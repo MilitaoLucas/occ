@@ -7,6 +7,7 @@ add_library(
     "${CMAKE_CURRENT_SOURCE_DIR}/integrals.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ccsd.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/density.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ci.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/triples.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/uccsd_so.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/uintegrals.cpp"
