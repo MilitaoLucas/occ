@@ -6,6 +6,7 @@ add_library(occ_dft_obj
     "${CMAKE_CURRENT_SOURCE_DIR}/dft_gradients.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/dft_method.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/functional.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/fxc.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/hirshfeld.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/voronoi_charges.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/nonlocal_correlation.cpp"

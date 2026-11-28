@@ -1,6 +1,7 @@
 set(OCC_DFT_INCLUDE_FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/dft.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/functional.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/fxc.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/grid_types.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/grid_utils.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/lebedev.h"
