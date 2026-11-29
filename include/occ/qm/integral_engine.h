@@ -208,6 +208,15 @@ public:
                             const std::vector<MolecularOrbitals> &mos,
                             const Mat &Schwarz = Mat()) const;
 
+  /// J and K of general (non-symmetric) AO densities, neither symmetrised:
+  /// J[D]_pq = sum_rs (pq|rs) D_rs, K[D]_pr = sum_qs (pq|rs) D_qs (left zero
+  /// without exchange), screened by the largest of all densities. The
+  /// products of linear response with transition densities need them.
+  std::vector<JKPair>
+  coulomb_and_exchange_nonsymmetric(const std::vector<Mat> &D,
+                                    const Mat &Schwarz = Mat(),
+                                    bool exchange = true) const;
+
   Eigen::Tensor<double, 4>
   four_center_integrals_tensor(const Mat &Schwarz = Mat()) const;
 

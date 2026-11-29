@@ -130,6 +130,78 @@ JKPair IntegralEngine::coulomb_and_exchange(SpinorbitalKind sk,
   }
 }
 
+namespace {
+// every one of the 8 index permutations (ab|cd) of a unique quartet, times scale / 8 (scale = the distinct ones):
+// J_ab += (ab|cd) D_cd, K_ac += (ab|cd) D_bd, so that a non-symmetric D needs no symmetrisation at the end
+template <ShellKind kind>
+std::vector<JKPair> jk_nonsymmetric_list(cint::IntegralEnvironment &env, const AOBasis &basis,
+                                         const detail::ShellPairList &shellpairs, const std::vector<Mat> &Ds,
+                                         double precision, const Mat &Schwarz, const bool exchange) {
+  using Result = IntegralEngine::IntegralResult<4>;
+  const int n = static_cast<int>(Ds[0].rows());
+  Mat Dmax = Ds[0].cwiseAbs();
+  for (size_t k = 1; k < Ds.size(); k++)
+    Dmax = Dmax.cwiseMax(Ds[k].cwiseAbs());
+  Dmax = 0.5 * (Dmax + Dmax.transpose()).eval();
+  const Mat Dnorm = shellblock_norm<SpinorbitalKind::Restricted, kind>(basis, Dmax);
+  occ::parallel::thread_local_storage<std::vector<JKPair>> local([&Ds, n]() {
+    return std::vector<JKPair>(Ds.size(), JKPair{Mat::Zero(n, n), Mat::Zero(n, n)});
+  });
+  auto f = [&Ds, &local, exchange](const Result &args) {
+    auto &jk = local.local();
+    const int pq = (args.shell[0] == args.shell[1]) ? 1 : 2;
+    const int prqs = (args.shell[0] == args.shell[2]) ? (args.shell[1] == args.shell[3] ? 1 : 2) : 2;
+    const int rs = (args.shell[2] == args.shell[3]) ? 1 : 2;
+    const double scale = pq * rs * prqs / 8.0;
+    for (size_t k = 0; k < Ds.size(); k++) {
+      const Mat &D = Ds[k];
+      Mat &J = jk[k].J, &K = jk[k].K;
+      for (int f3 = 0, f0123 = 0; f3 != args.dims[3]; ++f3) {
+        const int s = f3 + args.bf[3];
+        for (int f2 = 0; f2 != args.dims[2]; ++f2) {
+          const int r = f2 + args.bf[2];
+          for (int f1 = 0; f1 != args.dims[1]; ++f1) {
+            const int q = f1 + args.bf[1];
+            for (int f0 = 0; f0 != args.dims[0]; ++f0, ++f0123) {
+              const int p = f0 + args.bf[0];
+              const double v = args.buffer[f0123] * scale;
+              const int idx[8][4] = {{p, q, r, s}, {q, p, r, s}, {p, q, s, r}, {q, p, s, r},
+                                     {r, s, p, q}, {s, r, p, q}, {r, s, q, p}, {s, r, q, p}};
+              for (int x = 0; x < 8; x++) {
+                const int a = idx[x][0], b = idx[x][1], c = idx[x][2], d = idx[x][3];
+                J(a, b) += v * D(c, d);
+                if (exchange)
+                  K(a, c) += v * D(b, d);
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+  detail::evaluate_four_center_tbb<cint::Operator::coulomb, kind>(f, env, basis, shellpairs, Dnorm, Schwarz,
+                                                                    precision);
+  std::vector<JKPair> out(Ds.size(), JKPair{Mat::Zero(n, n), Mat::Zero(n, n)});
+  for (const auto &l : local)
+    for (size_t k = 0; k < Ds.size(); k++) {
+      out[k].J += l[k].J;
+      out[k].K += l[k].K;
+    }
+  return out;
+}
+} // namespace
+
+std::vector<JKPair> IntegralEngine::coulomb_and_exchange_nonsymmetric(const std::vector<Mat> &Ds,
+                                                                      const Mat &Schwarz, bool exchange) const {
+  if (Ds.empty())
+    return {};
+  if (is_spherical())
+    return jk_nonsymmetric_list<ShellKind::Spherical>(m_env, m_aobasis, m_shellpairs, Ds, m_precision, Schwarz,
+                                                      exchange);
+  return jk_nonsymmetric_list<ShellKind::Cartesian>(m_env, m_aobasis, m_shellpairs, Ds, m_precision, Schwarz,
+                                                    exchange);
+}
+
 std::vector<Mat>
 IntegralEngine::coulomb_list(SpinorbitalKind sk,
                              const std::vector<MolecularOrbitals> &mos,
