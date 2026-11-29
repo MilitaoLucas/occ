@@ -131,6 +131,15 @@ TDProducts td_products_unrestricted(const Wavefunction &scf, const TDKernel &ker
 /// TDA / RPA on a UHF / UKS reference by the Davidson of td_davidson.
 TDUResult tddft_unrestricted(const Wavefunction &scf, const TDKernel &kernel, const TDOptions &opts = {});
 
+/// The relaxed (Z-vector) difference density of a singlet root of a closed-
+/// shell reference, after Furche and Ahlrichs (JCP 117, 7433 (2002)): T + Z
+/// with T the unrelaxed part and (A + B) Z = -R solved by preconditioned
+/// conjugate gradients on td_products; the third derivative of E_xc in R is
+/// the central difference of the kernel products in the ground density.
+/// Spin-summed, AO basis, symmetric; iterations of the solve returned.
+Mat td_relaxed_difference_density(const Wavefunction &scf, const TDKernel &kernel, const TDRoot &root,
+                                  double tol = 1e-9, int *iterations = nullptr);
+
 /// Spin-summed unrelaxed difference density of a root in the MO basis of the
 /// reference (n_mo x n_mo); its trace is 0.
 Mat td_difference_density(const TDRoot &r, int n_occ, int n_mo);

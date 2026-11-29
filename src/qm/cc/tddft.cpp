@@ -384,6 +384,76 @@ TDUResult tddft_unrestricted(const Wavefunction &scf, const TDKernel &kernel, co
   return res;
 }
 
+Mat td_relaxed_difference_density(const Wavefunction &scf, const TDKernel &kernel, const TDRoot &root,
+                                  const double tol, int *iterations) {
+  if (scf.mo.kind != SpinorbitalKind::Restricted)
+    throw std::runtime_error("TDDFT: the relaxed density needs a restricted reference");
+  const int no = static_cast<int>(scf.mo.n_alpha), nmo = static_cast<int>(scf.mo.C.cols()), nv = nmo - no;
+  const Mat &C = scf.mo.C, Co = C.leftCols(no), Cv = C.rightCols(nv);
+  // spin-orbital amplitudes of either spin, (X + Y) / sqrt 2 and (X - Y) / sqrt 2, and the unrelaxed part T per spin
+  const Mat P = (root.X + root.Y) / std::sqrt(2.0), M = (root.X - root.Y) / std::sqrt(2.0);
+  Mat T = Mat::Zero(nmo, nmo);
+  T.topLeftCorner(no, no) = -0.5 * (P * P.transpose() + M * M.transpose());
+  T.bottomRightCorner(nv, nv) = 0.5 * (P.transpose() * P + M.transpose() * M);
+  const Mat Vp = Co * P * Cv.transpose(), Vm = Co * M * Cv.transpose(), Tao = C * T * C.transpose();
+  const Mat Vps = 0.5 * (Vp + Vp.transpose());
+  const ExchangeBuilder jkb(scf.basis, kernel);
+  const std::vector<JKPair> jk = jkb({Vp, Vm, Tao});
+  // H+[V] = 4 J[V] - (K[V] + K[V]^T) + 2 F[V], H-[V] = K[V]^T - K[V], K the kernel's exchange, F either spin's kernel
+  Mat Hp = 4.0 * jk[0].J, Hm = Mat::Zero(C.rows(), C.rows()), HT = 4.0 * jk[2].J, W = Mat::Zero(C.rows(), C.rows());
+  if (jkb.exchange()) {
+    Hp -= jk[0].K + jk[0].K.transpose();
+    Hm = jk[1].K.transpose() - jk[1].K;
+    HT -= jk[2].K + jk[2].K.transpose();
+  }
+  const Mat D0 = Co * Co.transpose();
+  if (kernel.fxc_ao) {
+    std::vector<Mat> Fa, Fb, Ga, Gb;
+    kernel.fxc_ao(D0, D0, {Vps, Tao}, {Vps, Tao}, Fa, Fb);
+    Hp += 2.0 * Fa[0];
+    HT += 2.0 * Fa[1];
+    // the third derivative contracted twice with (X + Y): d/de of the kernel product at the ground density D0 + e Vps
+    const double e = 1e-4;
+    kernel.fxc_ao(D0 + e * Vps, D0 + e * Vps, {Vps}, {Vps}, Fa, Fb);
+    kernel.fxc_ao(D0 - e * Vps, D0 - e * Vps, {Vps}, {Vps}, Ga, Gb);
+    W = (Fa[0] - Ga[0]) / (2.0 * e);
+    kernel.fxc_ao(D0, D0, {Vps}, {Vps}, Fa, Fb);
+  }
+  const Mat Hpvv = Cv.transpose() * Hp * Cv, Hmvv = Cv.transpose() * Hm * Cv, Hpoo = Co.transpose() * Hp * Co,
+            Hmoo = Co.transpose() * Hm * Co;
+  const Mat R = P * Hpvv.transpose() + M * Hmvv.transpose() - Hpoo.transpose() * P - Hmoo.transpose() * M +
+                Co.transpose() * HT * Cv + 2.0 * (Co.transpose() * W * Cv);
+  // (A + B) Z = -R by conjugate gradients preconditioned with the orbital-energy differences
+  const TDProducts prod = td_products(scf, kernel, false);
+  const int n = no * nv;
+  auto apply = [&](const Vec &v) {
+    Mat ApB, AmB;
+    prod.apply(Eigen::Map<const Mat>(v.data(), n, 1), ApB, AmB);
+    return Vec(ApB.col(0) + prod.diag.cwiseProduct(v));
+  };
+  const Vec b = -Eigen::Map<const Vec>(Mat(R.transpose()).data(), n);
+  Vec x = b.cwiseQuotient(prod.diag), r = b - apply(x), zr = r.cwiseQuotient(prod.diag), p = zr;
+  double rz = r.dot(zr);
+  int it = 0;
+  for (; it < 200 && r.norm() > tol; it++) {
+    const Vec Ap = apply(p);
+    const double al = rz / p.dot(Ap);
+    x += al * p;
+    r -= al * Ap;
+    zr = r.cwiseQuotient(prod.diag);
+    const double rzn = r.dot(zr);
+    p = zr + rzn / rz * p;
+    rz = rzn;
+  }
+  if (r.norm() > tol)
+    throw std::runtime_error("TDDFT: the Z-vector equations did not converge");
+  if (iterations)
+    *iterations = it;
+  const Mat Z = Eigen::Map<const Mat>(x.data(), nv, no).transpose();
+  const Mat dz = Co * Z * Cv.transpose();
+  return 2.0 * (Tao + 0.5 * (dz + dz.transpose()));
+}
+
 TDResult tddft(const Wavefunction &scf, const TDKernel &kernel, const TDOptions &opts) {
   if (scf.mo.kind != SpinorbitalKind::Restricted)
     throw std::runtime_error("TDDFT: the reference must be restricted (RHF/RKS)");
