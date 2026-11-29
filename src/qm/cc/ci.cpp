@@ -257,45 +257,25 @@ Vec rotate1(const Vec &g, const Mat &U) {
 
 } // namespace
 
-CIResult casci(const Wavefunction &scf, const CIOptions &opts) {
+ActiveSpace active_space(const Wavefunction &scf, const CIOptions &opts) {
   if (scf.mo.kind != SpinorbitalKind::Restricted)
     throw std::runtime_error("CASCI: the reference must be restricted (RHF)");
   const int nmo = static_cast<int>(scf.mo.C.cols());
   const int N = static_cast<int>(2 * scf.mo.n_alpha);
-  int ni = opts.n_internal, ne = opts.n_active_electrons, na_orb = opts.n_active;
+  int ni = opts.n_internal, ne = opts.n_active_electrons, n = opts.n_active;
   if (ni < 0)
     ni = ne < 0 ? 0 : (N - ne) / 2;
   if (ne < 0)
     ne = N - 2 * ni;
-  if (na_orb <= 0)
-    na_orb = nmo - ni;
-  const int mult = std::max(1, opts.multiplicity);
-  if (ni < 0 || ne < 0 || N - 2 * ni != ne || ni + na_orb > nmo || ne > 2 * na_orb || ((ne + mult - 1) & 1) ||
-      mult - 1 > ne)
+  if (n <= 0)
+    n = nmo - ni;
+  if (ni < 0 || ne < 0 || N - 2 * ni != ne || ni + n > nmo)
     throw std::runtime_error("CASCI: inconsistent active space (" + std::to_string(ne) + " electrons in " +
-                             std::to_string(na_orb) + " orbitals above " + std::to_string(ni) +
-                             " internal, multiplicity " + std::to_string(mult) + ")");
-  if (na_orb > 64)
-    throw std::runtime_error("CASCI: more than 64 active orbitals");
-  CIResult res;
-  res.n_internal = ni;
-  res.n_active = na_orb;
-  res.n_alpha = (ne + mult - 1) / 2;
-  res.n_beta = ne - res.n_alpha;
-  Space s;
-  s.n = na_orb;
-  s.na = res.n_alpha;
-  s.nb = res.n_beta;
-  s.A = strings(s.n, s.na);
-  s.B = strings(s.n, s.nb);
-  s.EA = excitations(s.A, s.n);
-  s.EB = excitations(s.B, s.n);
-  res.alpha_strings = s.A;
-  res.beta_strings = s.B;
-  const int n = s.n, n2 = n * n;
-  occ::log::info("CASCI({},{}) above {} internal orbitals: {} x {} = {} determinants", ne, n, ni, s.A.size(),
-                 s.B.size(), s.dim());
-
+                             std::to_string(n) + " orbitals above " + std::to_string(ni) + " internal)");
+  ActiveSpace as;
+  as.n_internal = ni;
+  as.n_active = n;
+  as.n_electrons = ne;
   // integrals over internal + active MOs; the internal orbitals fold into the core energy and h
   HartreeFock hf(scf.basis);
   Mat Hao = hf.compute_kinetic_matrix() + hf.compute_nuclear_attraction_matrix();
@@ -312,25 +292,59 @@ CIResult casci(const Wavefunction &scf, const CIOptions &opts) {
     for (int j = 0; j < ni; j++)
       ecore += 2.0 * eri(i, i, j, j) - eri(i, j, j, i);
   }
-  res.e_core = ecore;
-  Mat h = Mat::Zero(n, n);
+  as.e_core = ecore;
+  as.h = Mat::Zero(n, n);
+  as.eri.resize(n * n, n * n);
   for (int t = 0; t < n; t++)
     for (int u = 0; u < n; u++) {
       double v = hx(ni + t, ni + u);
       for (int i = 0; i < ni; i++)
         v += 2.0 * eri(ni + t, ni + u, i, i) - eri(ni + t, i, i, ni + u);
-      h(t, u) = v;
+      as.h(t, u) = v;
+      for (int a = 0; a < n; a++)
+        for (int b = 0; b < n; b++)
+          as.eri(t * n + u, a * n + b) = eri(ni + t, ni + u, ni + a, ni + b);
     }
-  Hamiltonian H;
+  return as;
+}
+
+// the string space and the sigma-vector Hamiltonian of an active space
+static CIResult setup(const ActiveSpace &as, const CIOptions &opts, Space &s, Hamiltonian &H) {
+  const int ni = as.n_internal, ne = as.n_electrons, mult = std::max(1, opts.multiplicity);
+  if (ne > 2 * as.n_active || ((ne + mult - 1) & 1) || mult - 1 > ne)
+    throw std::runtime_error("CASCI: inconsistent active space (" + std::to_string(ne) + " electrons in " +
+                             std::to_string(as.n_active) + " orbitals, multiplicity " + std::to_string(mult) + ")");
+  if (as.n_active > 64)
+    throw std::runtime_error("CASCI: more than 64 active orbitals");
+  CIResult res;
+  res.n_internal = ni;
+  res.n_active = as.n_active;
+  res.n_alpha = (ne + mult - 1) / 2;
+  res.n_beta = ne - res.n_alpha;
+  res.e_core = as.e_core;
+  s.n = as.n_active;
+  s.na = res.n_alpha;
+  s.nb = res.n_beta;
+  s.A = strings(s.n, s.na);
+  s.B = strings(s.n, s.nb);
+  s.EA = excitations(s.A, s.n);
+  s.EB = excitations(s.B, s.n);
+  res.alpha_strings = s.A;
+  res.beta_strings = s.B;
+  const int n = s.n, n2 = n * n;
+  const Mat &h = as.h;
+  auto eri = [&](int t, int u, int v, int w) { return as.eri(t * n + u, v * n + w); };
+  occ::log::debug("CASCI({},{}) above {} internal orbitals: {} x {} = {} determinants", ne, n, ni, s.A.size(),
+                  s.B.size(), s.dim());
   H.h1.resize(n2);
   H.V.resize(n2, n2);
   for (int t = 0; t < n; t++)
     for (int u = 0; u < n; u++) {
       double hp = h(t, u);
       for (int v = 0; v < n; v++) {
-        hp -= 0.5 * eri(ni + t, ni + v, ni + v, ni + u);
+        hp -= 0.5 * eri(t, v, v, u);
         for (int w = 0; w < n; w++)
-          H.V(t * n + u, v * n + w) = 0.5 * eri(ni + t, ni + u, ni + v, ni + w);
+          H.V(t * n + u, v * n + w) = 0.5 * eri(t, u, v, w);
       }
       H.h1[t * n + u] = hp;
     }
@@ -350,12 +364,45 @@ CIResult casci(const Wavefunction &scf, const CIOptions &opts) {
         e += (at + bt) * h(t, t);
         for (int u = 0; u < n; u++) {
           const int au = a >> u & 1, bu = b >> u & 1;
-          e += 0.5 * (at + bt) * (au + bu) * eri(ni + t, ni + t, ni + u, ni + u) -
-               0.5 * (at * au + bt * bu) * eri(ni + t, ni + u, ni + u, ni + t);
+          e += 0.5 * (at + bt) * (au + bu) * eri(t, t, u, u) -
+               0.5 * (at * au + bt * bu) * eri(t, u, u, t);
         }
       }
       H.diag[static_cast<size_t>(ia) * nB + ib] = e;
     }
+  return res;
+}
+
+CIRoot ci_state(const ActiveSpace &as, const CIOptions &opts, const Vec &c) {
+  Space s;
+  Hamiltonian H;
+  setup(as, opts, s, H);
+  if (c.size() != static_cast<Eigen::Index>(s.dim()))
+    throw std::runtime_error("CASCI: the CI vector does not match the active space");
+  const int rows = block_rows(s, opts.max_memory_mb);
+  CIRoot r;
+  r.c = c / c.norm();
+  r.energy = r.c.dot(sigma(s, H, r.c, rows)) + as.e_core;
+  rdms(s, r.c, rows, r);
+  return r;
+}
+
+Vec ci_sigma(const ActiveSpace &as, const CIOptions &opts, const Vec &c) {
+  Space s;
+  Hamiltonian H;
+  setup(as, opts, s, H);
+  if (c.size() != static_cast<Eigen::Index>(s.dim()))
+    throw std::runtime_error("CASCI: the CI vector does not match the active space");
+  return sigma(s, H, c, block_rows(s, opts.max_memory_mb));
+}
+
+CIResult ci_solve(const ActiveSpace &as, const CIOptions &opts, const std::vector<Vec> &guess) {
+  Space s;
+  Hamiltonian H;
+  CIResult res = setup(as, opts, s, H);
+  const int n = s.n, ne = as.n_electrons, mult = std::max(1, opts.multiplicity);
+  const double ecore = as.e_core;
+  const size_t dim = s.dim();
   const int rows = block_rows(s, opts.max_memory_mb);
 
   // Davidson on the lowest roots. Roots of another spin are dropped after convergence on <S^2>, so spare roots
@@ -408,6 +455,9 @@ CIResult casci(const Wavefunction &scf, const CIOptions &opts) {
       S.push_back(sigma(s, H, V.back(), rows));
       return true;
     };
+    for (size_t k = 0; k < guess.size() && static_cast<int>(V.size()) < nsolve; k++)
+      if (guess[k].size() == static_cast<Eigen::Index>(dim))
+        add(guess[k]);
     for (size_t k = 0; k < nguess && static_cast<int>(V.size()) < nsolve; k++) {
       Vec v = Vec::Zero(dim);
       v[order[k]] = 1.0;
@@ -533,6 +583,15 @@ CIResult casci(const Wavefunction &scf, const CIOptions &opts) {
                                " roots of multiplicity " + std::to_string(mult) + " in the whole space");
     nsolve = std::min<int>(static_cast<int>(dim), 2 * nsolve);
   }
+  return res;
+}
+
+CIResult casci(const Wavefunction &scf, const CIOptions &opts) {
+  const ActiveSpace as = active_space(scf, opts);
+  occ::log::info("CASCI({},{}) above {} internal orbitals", as.n_electrons, as.n_active, as.n_internal);
+  CIResult res = ci_solve(as, opts);
+  const int nmo = static_cast<int>(scf.mo.C.cols()), ni = as.n_internal, n = as.n_active;
+  const int want = static_cast<int>(res.roots.size());
   // natural active orbitals of the selected root, and every root's RDMs in them
   res.root = std::clamp(opts.root, 0, want - 1);
   const CIRoot &sel = res.roots[res.root];

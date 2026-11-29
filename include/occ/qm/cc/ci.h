@@ -50,6 +50,32 @@ struct CIResult {
   int root{0};
 };
 
+/// The active-space Hamiltonian over fixed orbitals: core energy (nuclear
+/// repulsion and internal orbitals), h_tu with the internal orbitals' Coulomb
+/// and exchange folded in, and (tu|vw) at (t*n+u, v*n+w). A caller may add a
+/// one-electron operator to h (an XCW perturbation) before ci_solve.
+struct ActiveSpace {
+  int n_internal{0}, n_active{0}, n_electrons{0};
+  double e_core{0.0};
+  Mat h, eri;
+};
+
+/// The integrals of an RHF reference's active space (opts: n_internal,
+/// n_active, n_active_electrons), the only part that needs the engine.
+ActiveSpace active_space(const Wavefunction &scf, const CIOptions &opts = {});
+
+/// The roots of an active-space Hamiltonian, RDMs over its own (canonical)
+/// orbitals; natural, occupations and U are left empty. guess: CI vectors to
+/// start the Davidson from (a warm start), the lowest diagonal elements fill up.
+CIResult ci_solve(const ActiveSpace &as, const CIOptions &opts = {}, const std::vector<Vec> &guess = {});
+
+/// Energy and RDMs of any CI vector c of the active space (normalised here),
+/// over its canonical orbitals: <c|H|c> + e_core, g1a, g1b, G, Gab.
+CIRoot ci_state(const ActiveSpace &as, const CIOptions &opts, const Vec &c);
+
+/// H c without the core energy, for any vector c of the active space.
+Vec ci_sigma(const ActiveSpace &as, const CIOptions &opts, const Vec &c);
+
 /// Knowles-Handy / Olsen determinant CI with a Davidson solver. Throws on an
 /// unrestricted reference, more than 64 active orbitals, or no convergence.
 CIResult casci(const Wavefunction &scf, const CIOptions &opts = {});
