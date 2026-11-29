@@ -275,6 +275,115 @@ TDProducts td_products(const Wavefunction &scf, const TDKernel &kernel, const bo
   return P;
 }
 
+TDProducts td_products_unrestricted(const Wavefunction &scf, const TDKernel &kernel) {
+  const int nbf = static_cast<int>(scf.mo.n_ao), nmo = static_cast<int>(scf.mo.C.cols());
+  const int noa = static_cast<int>(scf.mo.n_alpha), nob = static_cast<int>(scf.mo.n_beta), nva = nmo - noa, nvb = nmo - nob;
+  const int na = noa * nva, nb = nob * nvb;
+  const Mat Ca = block::a(scf.mo.C), Cb = block::b(scf.mo.C);
+  const Vec ea = block::a(scf.mo.energies), eb = block::b(scf.mo.energies);
+  const Mat Coa = Ca.leftCols(noa), Cva = Ca.rightCols(nva), Cob = Cb.leftCols(nob), Cvb = Cb.rightCols(nvb);
+  TDProducts P;
+  P.diag.resize(na + nb);
+  for (int i = 0; i < noa; i++)
+    for (int a = 0; a < nva; a++)
+      P.diag(i * nva + a) = ea(noa + a) - ea(i);
+  for (int i = 0; i < nob; i++)
+    for (int a = 0; a < nvb; a++)
+      P.diag(na + i * nvb + a) = eb(nob + a) - eb(i);
+  auto jkb = std::make_shared<ExchangeBuilder>(scf.basis, kernel);
+  const Mat D0a = Coa * Coa.transpose(), D0b = Cob * Cob.transpose();
+  const bool hasK = jkb->exchange();
+  auto fxc = kernel.fxc_ao;
+  P.apply = [=](const Mat &V, Mat &ApB, Mat &AmB) {
+    const int m = static_cast<int>(V.cols());
+    ApB.resize(na + nb, m);
+    AmB.setZero(na + nb, m);
+    std::vector<Mat> T(2 * m), Tsa(m), Tsb(m), Tt(m);
+    for (int k = 0; k < m; k++) {
+      const Mat va = Eigen::Map<const Mat>(V.col(k).data(), nva, noa).transpose();
+      const Mat vb = Eigen::Map<const Mat>(V.col(k).data() + na, nvb, nob).transpose();
+      T[k] = Coa * va * Cva.transpose();
+      T[m + k] = Cob * vb * Cvb.transpose();
+      Tsa[k] = 0.5 * (T[k] + T[k].transpose());
+      Tsb[k] = 0.5 * (T[m + k] + T[m + k].transpose());
+      Tt[k] = Tsa[k] + Tsb[k];
+    }
+    std::vector<JKPair> jk;
+    std::vector<Mat> J(m), Fa, Fb;
+    if (hasK) {
+      jk = (*jkb)(T);
+      for (int k = 0; k < m; k++)
+        J[k] = jk[k].J + jk[m + k].J;
+    }
+    else {
+      const std::vector<JKPair> j = (*jkb)(Tt, false);
+      for (int k = 0; k < m; k++)
+        J[k] = j[k].J;
+    }
+    if (fxc)
+      fxc(D0a, D0b, Tsa, Tsb, Fa, Fb);
+    for (int k = 0; k < m; k++)
+      for (int s = 0; s < 2; s++) {
+        const Mat &Co = s == 0 ? Coa : Cob, &Cv = s == 0 ? Cva : Cvb;
+        const int no = static_cast<int>(Co.cols()), nv = static_cast<int>(Cv.cols()), off = s == 0 ? 0 : na;
+        Mat X = 2.0 * J[k];
+        if (fxc)
+          X += 2.0 * (s == 0 ? Fa[k] : Fb[k]);
+        if (hasK) {
+          const Mat &K = jk[s * m + k].K;
+          X -= K + K.transpose();
+          const Mat q = -(Co.transpose() * (K - K.transpose()) * Cv);
+          AmB.col(k).segment(off, no * nv) = Eigen::Map<const Vec>(Mat(q.transpose()).data(), no * nv);
+        }
+        const Mat p = Co.transpose() * X * Cv;
+        ApB.col(k).segment(off, no * nv) = Eigen::Map<const Vec>(Mat(p.transpose()).data(), no * nv);
+      }
+  };
+  return P;
+}
+
+TDUResult tddft_unrestricted(const Wavefunction &scf, const TDKernel &kernel, const TDOptions &opts) {
+  if (scf.mo.kind != SpinorbitalKind::Unrestricted)
+    throw std::runtime_error("TDDFT: tddft_unrestricted needs a UHF/UKS reference");
+  const int nmo = static_cast<int>(scf.mo.C.cols());
+  TDUResult res;
+  res.n_occ_a = static_cast<int>(scf.mo.n_alpha);
+  res.n_occ_b = static_cast<int>(scf.mo.n_beta);
+  res.n_vir_a = nmo - res.n_occ_a;
+  res.n_vir_b = nmo - res.n_occ_b;
+  res.tda = opts.tda;
+  res.kernel = kernel.name;
+  const int noa = res.n_occ_a, nva = res.n_vir_a, nob = res.n_occ_b, nvb = res.n_vir_b, na = noa * nva;
+  const int want = std::min(std::max(1, opts.nroots), na + nob * nvb);
+  Vec w;
+  Mat XpY, XmY;
+  td_davidson(td_products_unrestricted(scf, kernel), want, opts.tda, opts.tol, opts.max_iter, w, XpY, XmY, res.info);
+  const Mat Ca = block::a(scf.mo.C), Cb = block::b(scf.mo.C);
+  IntegralEngine engine(scf.basis);
+  for (int k = 0; k < want; k++) {
+    TDURoot r;
+    r.omega = w(k);
+    const Vec x = 0.5 * (XpY.col(k) + XmY.col(k)), y = 0.5 * (XpY.col(k) - XmY.col(k));
+    r.Xa = Eigen::Map<const Mat>(x.data(), nva, noa).transpose();
+    r.Ya = Eigen::Map<const Mat>(y.data(), nva, noa).transpose();
+    r.Xb = Eigen::Map<const Mat>(x.data() + na, nvb, nob).transpose();
+    r.Yb = Eigen::Map<const Mat>(y.data() + na, nvb, nob).transpose();
+    // the spin-summed transition density through the restricted multipole, -2 tr(D r): D = T_sym
+    const Mat T = Ca.leftCols(noa) * (r.Xa + r.Ya) * Ca.rightCols(nva).transpose() +
+                  Cb.leftCols(nob) * (r.Xb + r.Yb) * Cb.rightCols(nvb).transpose();
+    MolecularOrbitals m;
+    m.kind = SpinorbitalKind::Restricted;
+    m.D = 0.5 * (T + T.transpose());
+    const Vec d = engine.multipole(1, m);
+    for (int c = 0; c < 3; c++)
+      r.mu(c) = -0.5 * d(c);
+    r.f = 2.0 / 3.0 * r.omega * r.mu.squaredNorm();
+    res.roots.push_back(r);
+  }
+  occ::log::info("{} unrestricted {}: {} roots, first {:.6f} Eh", kernel.name, opts.tda ? "TDA" : "RPA", want, w(0));
+  return res;
+}
+
 TDResult tddft(const Wavefunction &scf, const TDKernel &kernel, const TDOptions &opts) {
   if (scf.mo.kind != SpinorbitalKind::Restricted)
     throw std::runtime_error("TDDFT: the reference must be restricted (RHF/RKS)");

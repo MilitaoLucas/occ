@@ -105,6 +105,32 @@ TDResult tddft(const Wavefunction &scf, const TDKernel &kernel, const TDOptions 
 /// densities, occ's direct four-centre builds) and the kernel's fxc_ao.
 TDProducts td_products(const Wavefunction &scf, const TDKernel &kernel, bool triplet);
 
+/// One excitation of an unrestricted reference: X, Y per spin (n_occ_s x
+/// n_vir_s), sum over both spins of X^2 - Y^2 = 1, no spin adaptation (the
+/// roots of every spin state reachable from the reference, as PySCF's TDU);
+/// mu = sum_s (X + Y)_s <i|r|a>_s and f = 2/3 omega |mu|^2.
+struct TDURoot {
+  double omega{0.0}, f{0.0};
+  Vec3 mu{0, 0, 0};
+  Mat Xa, Xb, Ya, Yb;
+};
+
+struct TDUResult {
+  std::vector<TDURoot> roots;
+  int n_occ_a{0}, n_vir_a{0}, n_occ_b{0}, n_vir_b{0};
+  bool tda{false};
+  std::string kernel;
+  TDSolverInfo info;
+};
+
+/// The products of an unrestricted reference, alpha pairs (i * n_vir_a + a)
+/// then beta pairs: (A + B) v_s = 2 J[T_a + T_b] - 2 c_x K_sym[T_s] + 2 F_s,
+/// (A - B) v_s = -2 c_x K_anti[T_s], T_s = C_occ,s v_s C_vir,s^T.
+TDProducts td_products_unrestricted(const Wavefunction &scf, const TDKernel &kernel);
+
+/// TDA / RPA on a UHF / UKS reference by the Davidson of td_davidson.
+TDUResult tddft_unrestricted(const Wavefunction &scf, const TDKernel &kernel, const TDOptions &opts = {});
+
 /// Spin-summed unrelaxed difference density of a root in the MO basis of the
 /// reference (n_mo x n_mo); its trace is 0.
 Mat td_difference_density(const TDRoot &r, int n_occ, int n_mo);
