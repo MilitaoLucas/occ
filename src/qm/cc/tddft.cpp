@@ -27,6 +27,10 @@ Mat td_difference_density(const TDRoot &r, const int no, const int nmo) {
   return d;
 }
 
+Mat td_transition_density(const TDRoot &r, const Mat &Co, const Mat &Cv) {
+  return std::sqrt(2.0) * Co * (r.X + r.Y) * Cv.transpose();
+}
+
 TDResult tddft(const Wavefunction &scf, const TDKernel &kernel, const TDOptions &opts) {
   if (scf.mo.kind != SpinorbitalKind::Restricted)
     throw std::runtime_error("TDDFT: the reference must be restricted (RHF/RKS)");

@@ -56,4 +56,8 @@ TDResult tddft(const Wavefunction &scf, const TDKernel &kernel, const TDOptions 
 /// reference (n_mo x n_mo); its trace is 0.
 Mat td_difference_density(const TDRoot &r, int n_occ, int n_mo);
 
+/// AO transition density of a singlet root, sqrt(2) Co (X + Y) Cv^T, so that
+/// rho_0n(r) = sum T_mn chi_m chi_n and the transition dipole is tr(T r).
+Mat td_transition_density(const TDRoot &r, const Mat &Co, const Mat &Cv);
+
 } // namespace occ::qm::cc
