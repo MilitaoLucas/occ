@@ -8,6 +8,13 @@
 #include <stdexcept>
 #include <vector>
 #include <xc.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#ifdef OCC_DENSITY_CBLAS
+extern "C" void cblas_dgemm(int layout, int transa, int transb, int m, int n, int k, double alpha, const double *a,
+                            int lda, const double *b, int ldb, double beta, double *c, int ldc);
+#endif
 
 // The kernel as the second variation of E_xc[rho_a, rho_b, s_aa, s_ab, s_bb] at
 // rho_a = rho_b = rho / 2, for transition densities t = phi_i phi_a with
@@ -127,7 +134,8 @@ struct FxcProducts {
   std::shared_ptr<TDKernelGrid> settings;
   bool gga{false}, mgga{false};
   struct Batch {
-    size_t first{0};
+    std::vector<int> pts;
+    Mat3N xyz;
     int np{0};
     std::vector<int> idx;
     Mat phi, dphi[3];
@@ -138,8 +146,7 @@ struct FxcProducts {
   bool cached{false};
 
   void evaluate(Batch &b) const {
-    const auto &mg = grid->get_molecular_grid_points();
-    const auto g = occ::gto::evaluate_basis(basis, mg.points().middleCols(b.first, b.np), gga ? 1 : 0);
+    const auto g = occ::gto::evaluate_basis(basis, b.xyz, gga ? 1 : 0);
     if (b.idx.empty()) {
       const double thr = settings->screen;
       for (int m = 0; m < g.phi.cols(); m++) {
@@ -168,36 +175,94 @@ struct FxcProducts {
         S(i, j) = M(idx[i], idx[j]);
     return S;
   }
-  // ground-state densities, gradients and libxc's derivatives per batch
+  // the grid in spatially compact batches: points ordered along a Morton curve of settings->cell cells and cut every
+  // settings->batch points, so that a batch spans a small box and the screen drops most functions. Points where the
+  // ground-state density is below settings->rho_cut (the kernel is zero there) are left out. The basis on the batches
+  // is evaluated once and kept when it fits in cache_mb
+  void make_batches(const std::vector<int> &pts) {
+    const auto &mg = grid->get_molecular_grid_points();
+    const Mat3N &P = mg.points();
+    const int npt = static_cast<int>(pts.size()), block = std::max(16, settings->batch);
+    batches.clear();
+    for (int l = 0; l < npt; l += block) {
+      Batch b;
+      b.np = std::min(block, npt - l);
+      b.pts.assign(pts.begin() + l, pts.begin() + l + b.np);
+      b.xyz.resize(3, b.np);
+      b.w.resize(b.np);
+      for (int p = 0; p < b.np; p++) {
+        b.xyz.col(p) = P.col(b.pts[p]);
+        b.w(p) = mg.weights()(b.pts[p]);
+      }
+      batches.push_back(std::move(b));
+    }
+  }
+  void build_batches(const Mat &Da, const Mat &Db) {
+    const auto &mg = grid->get_molecular_grid_points();
+    const Mat3N &P = mg.points();
+    const int npt = static_cast<int>(mg.weights().size());
+    const Vec lo = P.rowwise().minCoeff();
+    const double cell = settings->cell > 0.0 ? settings->cell : 1.0;
+    std::vector<uint64_t> key(npt);
+    for (int p = 0; p < npt; p++) {
+      uint64_t k = 0;
+      for (int c = 0; c < 3; c++) {
+        const uint64_t v = static_cast<uint64_t>(std::min(1048575.0, std::floor((P(c, p) - lo(c)) / cell)));
+        for (int bit = 0; bit < 20; bit++)
+          k |= ((v >> bit) & 1ULL) << (3 * bit + c);
+      }
+      key[p] = k;
+    }
+    std::vector<int> order(npt);
+    for (int p = 0; p < npt; p++)
+      order[p] = p;
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return key[a] < key[b]; });
+    if (settings->rho_cut > 0.0) {
+      make_batches(order);
+      std::vector<char> keep(npt, 1);
+#pragma omp parallel for schedule(dynamic)
+      for (int bi = 0; bi < static_cast<int>(batches.size()); bi++) {
+        Batch &b = batches[bi];
+        const auto g = occ::gto::evaluate_basis(basis, b.xyz, 0);
+        const Vec rho = (g.phi * (Da + Db)).cwiseProduct(g.phi).rowwise().sum();
+        for (int p = 0; p < b.np; p++)
+          keep[b.pts[p]] = rho(p) >= settings->rho_cut;
+      }
+      std::vector<int> kept;
+      for (int p : order)
+        if (keep[p])
+          kept.push_back(p);
+      order.swap(kept);
+    }
+    make_batches(order);
+    size_t kept = 0;
+#pragma omp parallel for schedule(dynamic) reduction(+ : kept)
+    for (int bi = 0; bi < static_cast<int>(batches.size()); bi++) {
+      evaluate(batches[bi]);
+      kept += batches[bi].idx.size() * static_cast<size_t>(batches[bi].np);
+    }
+    settings->points = order.size();
+    settings->function_points = kept;
+    cached = settings->cache && kept * (gga ? 4 : 1) * sizeof(double) <= settings->cache_mb * size_t(1024) * 1024;
+    if (!cached)
+      for (Batch &b : batches) {
+        b.phi.resize(0, 0);
+        for (int c = 0; c < 3; c++)
+          b.dphi[c].resize(0, 0);
+      }
+  }
+  // ground-state densities, gradients and libxc's derivatives per batch; the basis is not evaluated again
   void setup(const Mat &Da, const Mat &Db) {
     D0a = Da;
     D0b = Db;
-    const auto &mg = grid->get_molecular_grid_points();
-    const size_t npt = mg.weights().size(), block = 128;
-    if (batches.empty()) {
-      for (size_t l = 0; l < npt; l += block) {
-        Batch b;
-        b.first = l;
-        b.np = static_cast<int>(std::min(block, npt - l));
-        batches.push_back(b);
-      }
-    }
-    size_t kept = 0;
-    for (Batch &b : batches) {
-      evaluate(b);
-      kept += b.idx.size() * static_cast<size_t>(b.np);
-    }
-    settings->points = npt;
-    settings->function_points = kept;
-    cached = settings->cache &&
-             kept * (gga ? 4 : 1) * sizeof(double) <= settings->cache_mb * size_t(1024) * 1024;
+    if (batches.empty())
+      build_batches(Da, Db);
 #pragma omp parallel for schedule(dynamic)
     for (int bi = 0; bi < static_cast<int>(batches.size()); bi++) {
       Batch &b = batches[bi];
       if (!cached)
         evaluate(b);
       const int np = b.np;
-      b.w = mg.weights().segment(b.first, np);
       const Mat Pa = b.phi * sub(Da, b.idx), Pb = b.phi * sub(Db, b.idx);
       const Vec ra = Pa.cwiseProduct(b.phi).rowwise().sum(), rb = Pb.cwiseProduct(b.phi).rowwise().sum();
       for (int c = 0; c < 3; c++) {
@@ -293,26 +358,103 @@ struct FxcProducts {
       }
     }
   }
-  // F_a, F_b for every trial pair (Ta[k], Tb[k]), symmetric AO matrices
+  // t = sum_j X_pj phi_pj and, for a GGA, gt_c = 2 sum_j X_pj dphi_c,pj, in one pass over the column-major X block
+  void contract(const double *X, const Batch &b, const int np, const int nb, Vec &t, Vec *gt) const {
+    t = Vec::Zero(np);
+    for (int c = 0; c < 3 && gga; c++)
+      gt[c] = Vec::Zero(np);
+    double *pt = t.data();
+    for (int j = 0; j < nb; j++) {
+      const double *x = X + static_cast<size_t>(j) * np, *ph = b.phi.data() + static_cast<size_t>(j) * np;
+      if (!gga) {
+        for (int p = 0; p < np; p++)
+          pt[p] += x[p] * ph[p];
+        continue;
+      }
+      const double *dx = b.dphi[0].data() + static_cast<size_t>(j) * np, *dy = b.dphi[1].data() + static_cast<size_t>(j) * np,
+                   *dz = b.dphi[2].data() + static_cast<size_t>(j) * np;
+      double *g0 = gt[0].data(), *g1 = gt[1].data(), *g2 = gt[2].data();
+      for (int p = 0; p < np; p++) {
+        pt[p] += x[p] * ph[p];
+        g0[p] += x[p] * dx[p];
+        g1[p] += x[p] * dy[p];
+        g2[p] += x[p] * dz[p];
+      }
+    }
+    for (int c = 0; c < 3 && gga; c++)
+      gt[c] *= 2.0;
+  }
+  // M_pj = a_p phi_pj + sum_c v_c,p dphi_c,pj into the column-major block M (weights already in a and v)
+  void assemble(double *M, const Batch &b, const int np, const int nb, const Vec &a, const Vec *v) const {
+    for (int j = 0; j < nb; j++) {
+      double *m = M + static_cast<size_t>(j) * np;
+      const double *ph = b.phi.data() + static_cast<size_t>(j) * np;
+      if (!v) {
+        for (int p = 0; p < np; p++)
+          m[p] = a[p] * ph[p];
+        continue;
+      }
+      const double *dx = b.dphi[0].data() + static_cast<size_t>(j) * np, *dy = b.dphi[1].data() + static_cast<size_t>(j) * np,
+                   *dz = b.dphi[2].data() + static_cast<size_t>(j) * np, *v0 = v[0].data(), *v1 = v[1].data(), *v2 = v[2].data();
+      for (int p = 0; p < np; p++)
+        m[p] = a[p] * ph[p] + v0[p] * dx[p] + v1[p] * dy[p] + v2[p] * dz[p];
+    }
+  }
+  // C = op(A) B: MKL's dgemm where the consumer links it (OCC_DENSITY_CBLAS), serial inside the batch loop
+  static void mm(const Mat &A, const bool ta, const Mat &B, Mat &C) {
+    const int m = static_cast<int>(ta ? A.cols() : A.rows()), k = static_cast<int>(ta ? A.rows() : A.cols());
+    C.resize(m, B.cols());
+#ifdef OCC_DENSITY_CBLAS
+    cblas_dgemm(102, ta ? 112 : 111, 111, m, static_cast<int>(B.cols()), k, 1.0, A.data(), static_cast<int>(A.rows()),
+                B.data(), static_cast<int>(B.rows()), 0.0, C.data(), m);
+#else
+    if (ta)
+      C.noalias() = A.transpose() * B;
+    else
+      C.noalias() = A * B;
+#endif
+  }
+  // F_a, F_b for every trial pair (Ta[k], Tb[k]), symmetric AO matrices. Per batch all trials of a chunk go through one
+  // GEMM each way (phi [T_1 .. T_m] and phi^T [w M_1 .. w M_m]); chunks keep the per-thread accumulators within 1 GB.
+  // Closed shell (D0a = D0b) with t_b = +-t_a: F_b = +-F_a, only F_a is integrated
   void apply(const std::vector<Mat> &Ta, const std::vector<Mat> &Tb, std::vector<Mat> &Fa, std::vector<Mat> &Fb) {
     const int nbf = static_cast<int>(D0a.rows()), nk = static_cast<int>(Ta.size());
     Fa.assign(nk, Mat::Zero(nbf, nbf));
     Fb.assign(nk, Mat::Zero(nbf, nbf));
-    // closed shell (D0a = D0b) with t_b = +-t_a: F_b = +-F_a, only F_a is integrated
     std::vector<int> sym(nk, 0);
     const bool closed = D0a == D0b;
-    for (int k = 0; k < nk && closed; k++)
-      sym[k] = Tb[k] == Ta[k] ? 1 : (Tb[k] == -Ta[k] ? -1 : 0);
+    bool allsym = true;
+    for (int k = 0; k < nk; k++) {
+      sym[k] = !closed ? 0 : (Tb[k] == Ta[k] ? 1 : (Tb[k] == -Ta[k] ? -1 : 0));
+      allsym = allsym && sym[k] != 0;
+    }
+#ifdef _OPENMP
+    const size_t nthr = static_cast<size_t>(omp_get_max_threads());
+#else
+    const size_t nthr = 1;
+#endif
+    const size_t per = static_cast<size_t>(nbf) * nbf * sizeof(double) * (allsym ? 1 : 2) * nthr;
+    const int chunk = std::max(1, std::min(nk, static_cast<int>((size_t(1) << 30) / std::max<size_t>(per, 1))));
+    for (int k0 = 0; k0 < nk; k0 += chunk)
+      apply_chunk(Ta, Tb, sym, k0, std::min(nk, k0 + chunk), allsym, Fa, Fb);
+    for (int k = 0; k < nk; k++)
+      if (sym[k] != 0)
+        Fb[k] = sym[k] * Fa[k];
+  }
+  void apply_chunk(const std::vector<Mat> &Ta, const std::vector<Mat> &Tb, const std::vector<int> &sym, const int k0,
+                   const int k1, const bool allsym, std::vector<Mat> &Fa, std::vector<Mat> &Fb) {
+    const int nbf = static_cast<int>(D0a.rows()), m = k1 - k0;
 #pragma omp parallel
     {
-      std::vector<Mat> fa(nk, Mat::Zero(nbf, nbf)), fb(nk, Mat::Zero(nbf, nbf));
+      std::vector<Mat> fa(m, Mat::Zero(nbf, nbf)), fb(allsym ? 0 : m, Mat::Zero(nbf, nbf));
       Batch tmp;
+      Mat TA, TB, XA, XB, MA, MB, GA, GB, YA[3], YB[3], Z, S;
 #pragma omp for schedule(dynamic)
       for (int bi = 0; bi < static_cast<int>(batches.size()); bi++) {
         const Batch &b0 = batches[bi];
         const Batch *bp = &b0;
         if (!cached) {
-          tmp.first = b0.first;
+          tmp.xyz = b0.xyz;
           tmp.np = b0.np;
           tmp.idx = b0.idx;
           evaluate(tmp);
@@ -322,43 +464,64 @@ struct FxcProducts {
         const int np = b.np, nb = static_cast<int>(b0.idx.size());
         if (nb == 0)
           continue;
-        for (int k = 0; k < nk; k++) {
-          const int s = sym[k];
-          const Mat Xa = b.phi * sub(Ta[k], b0.idx), Xb = s != 0 ? Mat(s * Xa) : Mat(b.phi * sub(Tb[k], b0.idx));
-          const Vec ta = Xa.cwiseProduct(b.phi).rowwise().sum(), tb = Xb.cwiseProduct(b.phi).rowwise().sum();
+        TA.resize(nb, static_cast<Eigen::Index>(nb) * m);
+        for (int k = 0; k < m; k++)
+          TA.middleCols(k * nb, nb) = sub(Ta[k0 + k], b0.idx);
+        if (!allsym) {
+          TB.resize(nb, static_cast<Eigen::Index>(nb) * m);
+          for (int k = 0; k < m; k++)
+            TB.middleCols(k * nb, nb) = sym[k0 + k] != 0 ? Mat(sym[k0 + k] * TA.middleCols(k * nb, nb)) : sub(Tb[k0 + k], b0.idx);
+        }
+        mm(b.phi, false, TA, XA);
+        if (!allsym)
+          mm(b.phi, false, TB, XB);
+        if (mgga)
+          for (int c = 0; c < 3; c++) {
+            mm(b.dphi[c], false, TA, YA[c]);
+            if (!allsym)
+              mm(b.dphi[c], false, TB, YB[c]);
+          }
+        MA.resize(np, static_cast<Eigen::Index>(nb) * m);
+        if (!allsym)
+          MB.setZero(np, static_cast<Eigen::Index>(nb) * m);
+        Mat RAw = Mat::Zero(np, m), RBw = Mat::Zero(np, m);
+        for (int k = 0; k < m; k++) {
+          const int s = sym[k0 + k];
+          // one pass over each X block for the trial density and its gradient
+          Vec ta, tb, gta[3], gtb[3];
+          contract(XA.data() + static_cast<size_t>(k) * nb * np, b, np, nb, ta, gta);
+          if (allsym) {
+            tb = s * ta;
+            for (int c = 0; c < 3; c++)
+              gtb[c] = s * gta[c];
+          }
+          else
+            contract(XB.data() + static_cast<size_t>(k) * nb * np, b, np, nb, tb, gtb);
           Vec pa = b0.r2[0].cwiseProduct(ta) + b0.r2[1].cwiseProduct(tb);
           Vec pb = b0.r2[1].cwiseProduct(ta) + b0.r2[2].cwiseProduct(tb);
-          Mat Ma = 0.5 * pa.asDiagonal() * b.phi, Mb;
           Vec Ra, Rb;
           if (gga) {
-            Vec gta[3], gtb[3];
             Vec Daa = Vec::Zero(np), Dab = Vec::Zero(np), Dbb = Vec::Zero(np);
             for (int c = 0; c < 3; c++) {
-              gta[c] = 2.0 * Xa.cwiseProduct(b.dphi[c]).rowwise().sum();
-              gtb[c] = 2.0 * Xb.cwiseProduct(b.dphi[c]).rowwise().sum();
               Daa += 2.0 * b0.ga[c].cwiseProduct(gta[c]);
               Dab += b0.ga[c].cwiseProduct(gtb[c]) + b0.gb[c].cwiseProduct(gta[c]);
               Dbb += 2.0 * b0.gb[c].cwiseProduct(gtb[c]);
             }
-            const Vec *R = b0.rs, *S = b0.s2;
+            const Vec *R = b0.rs, *SS = b0.s2;
             pa += R[0].cwiseProduct(Daa) + R[1].cwiseProduct(Dab) + R[2].cwiseProduct(Dbb);
             pb += R[3].cwiseProduct(Daa) + R[4].cwiseProduct(Dab) + R[5].cwiseProduct(Dbb);
-            Vec Qaa = R[0].cwiseProduct(ta) + R[3].cwiseProduct(tb) + S[0].cwiseProduct(Daa) + S[1].cwiseProduct(Dab) + S[2].cwiseProduct(Dbb);
-            Vec Qab = R[1].cwiseProduct(ta) + R[4].cwiseProduct(tb) + S[1].cwiseProduct(Daa) + S[3].cwiseProduct(Dab) + S[4].cwiseProduct(Dbb);
-            Vec Qbb = R[2].cwiseProduct(ta) + R[5].cwiseProduct(tb) + S[2].cwiseProduct(Daa) + S[4].cwiseProduct(Dab) + S[5].cwiseProduct(Dbb);
+            Vec Qaa = R[0].cwiseProduct(ta) + R[3].cwiseProduct(tb) + SS[0].cwiseProduct(Daa) + SS[1].cwiseProduct(Dab) + SS[2].cwiseProduct(Dbb);
+            Vec Qab = R[1].cwiseProduct(ta) + R[4].cwiseProduct(tb) + SS[1].cwiseProduct(Daa) + SS[3].cwiseProduct(Dab) + SS[4].cwiseProduct(Dbb);
+            Vec Qbb = R[2].cwiseProduct(ta) + R[5].cwiseProduct(tb) + SS[2].cwiseProduct(Daa) + SS[4].cwiseProduct(Dab) + SS[5].cwiseProduct(Dbb);
             if (mgga) {
-              Vec ua = Vec::Zero(np), ub;
-              const Mat Ts = sub(Ta[k], b0.idx);
-              for (int c = 0; c < 3; c++)
-                ua += 0.5 * (b.dphi[c] * Ts).cwiseProduct(b.dphi[c]).rowwise().sum();
-              if (s != 0)
-                ub = s * ua;
-              else {
-                ub = Vec::Zero(np);
-                const Mat Tt = sub(Tb[k], b0.idx);
-                for (int c = 0; c < 3; c++)
-                  ub += 0.5 * (b.dphi[c] * Tt).cwiseProduct(b.dphi[c]).rowwise().sum();
+              Vec ua = Vec::Zero(np), ub = Vec::Zero(np);
+              for (int c = 0; c < 3; c++) {
+                ua += 0.5 * YA[c].middleCols(k * nb, nb).cwiseProduct(b.dphi[c]).rowwise().sum();
+                if (!allsym)
+                  ub += 0.5 * YB[c].middleCols(k * nb, nb).cwiseProduct(b.dphi[c]).rowwise().sum();
               }
+              if (allsym)
+                ub = s * ua;
               const Vec *RT = b0.rt, *ST = b0.st, *TT = b0.tt;
               pa += RT[0].cwiseProduct(ua) + RT[1].cwiseProduct(ub);
               pb += RT[2].cwiseProduct(ua) + RT[3].cwiseProduct(ub);
@@ -368,48 +531,63 @@ struct FxcProducts {
               Ra = RT[0].cwiseProduct(ta) + RT[2].cwiseProduct(tb) + ST[0].cwiseProduct(Daa) + ST[2].cwiseProduct(Dab) + ST[4].cwiseProduct(Dbb) + TT[0].cwiseProduct(ua) + TT[1].cwiseProduct(ub);
               Rb = RT[1].cwiseProduct(ta) + RT[3].cwiseProduct(tb) + ST[1].cwiseProduct(Daa) + ST[3].cwiseProduct(Dab) + ST[5].cwiseProduct(Dbb) + TT[1].cwiseProduct(ua) + TT[2].cwiseProduct(ub);
             }
-            Ma = 0.5 * pa.asDiagonal() * b.phi;
-            if (s == 0)
-              Mb = 0.5 * pb.asDiagonal() * b.phi;
+            Vec Va[3], Vb[3];
             for (int c = 0; c < 3; c++) {
-              const Vec Va = 2.0 * Qaa.cwiseProduct(b0.ga[c]) + Qab.cwiseProduct(b0.gb[c]) + 2.0 * b0.vs[0].cwiseProduct(gta[c]) + b0.vs[1].cwiseProduct(gtb[c]);
-              Ma.noalias() += Va.asDiagonal() * b.dphi[c];
-              if (s != 0)
-                continue;
-              const Vec Vb = 2.0 * Qbb.cwiseProduct(b0.gb[c]) + Qab.cwiseProduct(b0.ga[c]) + 2.0 * b0.vs[2].cwiseProduct(gtb[c]) + b0.vs[1].cwiseProduct(gta[c]);
-              Mb.noalias() += Vb.asDiagonal() * b.dphi[c];
+              Va[c] = b0.w.cwiseProduct(2.0 * Qaa.cwiseProduct(b0.ga[c]) + Qab.cwiseProduct(b0.gb[c]) + 2.0 * b0.vs[0].cwiseProduct(gta[c]) + b0.vs[1].cwiseProduct(gtb[c]));
+              if (s == 0)
+                Vb[c] = b0.w.cwiseProduct(2.0 * Qbb.cwiseProduct(b0.gb[c]) + Qab.cwiseProduct(b0.ga[c]) + 2.0 * b0.vs[2].cwiseProduct(gtb[c]) + b0.vs[1].cwiseProduct(gta[c]));
+            }
+            assemble(MA.data() + static_cast<size_t>(k) * nb * np, b, np, nb, Vec(0.5 * b0.w.cwiseProduct(pa)), Va);
+            if (s == 0)
+              assemble(MB.data() + static_cast<size_t>(k) * nb * np, b, np, nb, Vec(0.5 * b0.w.cwiseProduct(pb)), Vb);
+          }
+          else {
+            assemble(MA.data() + static_cast<size_t>(k) * nb * np, b, np, nb, Vec(0.5 * b0.w.cwiseProduct(pa)), nullptr);
+            if (s == 0)
+              assemble(MB.data() + static_cast<size_t>(k) * nb * np, b, np, nb, Vec(0.5 * b0.w.cwiseProduct(pb)), nullptr);
+          }
+          if (mgga) {
+            RAw.col(k) = b0.w.cwiseProduct(Ra);
+            if (s == 0)
+              RBw.col(k) = b0.w.cwiseProduct(Rb);
+          }
+        }
+        mm(b.phi, true, MA, GA);
+        if (!allsym)
+          mm(b.phi, true, MB, GB);
+        // the tau vertex, symmetric: 1/4 of it here, as G enters as G + G^T
+        if (mgga)
+          for (int c = 0; c < 3; c++)
+            for (int side = 0; side < (allsym ? 1 : 2); side++) {
+              const Mat &Rw = side == 0 ? RAw : RBw;
+              Z.resize(np, static_cast<Eigen::Index>(nb) * m);
+              for (int k = 0; k < m; k++)
+                Z.middleCols(k * nb, nb) = Rw.col(k).asDiagonal() * b.dphi[c];
+              Mat Gt;
+              mm(b.dphi[c], true, Z, Gt);
+              (side == 0 ? GA : GB) += 0.25 * Gt;
+            }
+        for (int side = 0; side < (allsym ? 1 : 2); side++)
+          for (int k = 0; k < m; k++) {
+            if (side == 1 && sym[k0 + k] != 0)
+              continue;
+            const auto G = (side == 0 ? GA : GB).middleCols(k * nb, nb);
+            S = G + G.transpose();
+            Mat &f = side == 0 ? fa[k] : fb[k];
+            for (int j = 0; j < nb; j++) {
+              double *col = f.col(b0.idx[j]).data();
+              for (int i = 0; i < nb; i++)
+                col[b0.idx[i]] += S(i, j);
             }
           }
-          else if (s == 0)
-            Mb = 0.5 * pb.asDiagonal() * b.phi;
-          Mat Ga = b.phi.transpose() * (b0.w.asDiagonal() * Ma);
-          // the tau vertex, symmetric: 1/4 of it here, as Ga enters as Ga + Ga^T
-          if (mgga)
-            for (int c = 0; c < 3; c++)
-              Ga.noalias() += 0.25 * b.dphi[c].transpose() * (b0.w.cwiseProduct(Ra).asDiagonal() * b.dphi[c]);
-          for (int j = 0; j < nb; j++)
-            for (int i = 0; i < nb; i++)
-              fa[k](b0.idx[i], b0.idx[j]) += Ga(i, j) + Ga(j, i);
-          if (s != 0)
-            continue;
-          Mat Gb = b.phi.transpose() * (b0.w.asDiagonal() * Mb);
-          if (mgga)
-            for (int c = 0; c < 3; c++)
-              Gb.noalias() += 0.25 * b.dphi[c].transpose() * (b0.w.cwiseProduct(Rb).asDiagonal() * b.dphi[c]);
-          for (int j = 0; j < nb; j++)
-            for (int i = 0; i < nb; i++)
-              fb[k](b0.idx[i], b0.idx[j]) += Gb(i, j) + Gb(j, i);
-        }
       }
 #pragma omp critical
-      for (int k = 0; k < nk; k++) {
-        Fa[k] += fa[k];
-        Fb[k] += fb[k];
+      for (int k = 0; k < m; k++) {
+        Fa[k0 + k] += fa[k];
+        if (!allsym)
+          Fb[k0 + k] += fb[k];
       }
     }
-    for (int k = 0; k < nk; k++)
-      if (sym[k] != 0)
-        Fb[k] = sym[k] * Fa[k];
   }
 };
 

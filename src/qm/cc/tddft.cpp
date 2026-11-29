@@ -6,6 +6,7 @@
 #include <occ/qm/cc/tddft.h>
 #include <occ/qm/cc/thc.h>
 #include <occ/qm/integral_engine.h>
+#include <occ/qm/integral_engine_df.h>
 #include <stdexcept>
 
 // Linear response (Casida) in the spin-adapted closed-shell form, with
@@ -25,25 +26,56 @@ namespace {
 // c_x = alpha + beta on 1/r, c_lr = -beta on erf(omega r) / r), and J[T]; the erf engine shares the 1/r Schwarz bound
 struct ExchangeBuilder {
   std::shared_ptr<IntegralEngine> full, lr;
+  std::shared_ptr<IntegralEngineDF> df;
+  std::shared_ptr<NonsymmetricERIStore> store, store_lr;
+  size_t store_bytes{0};
   Mat schwarz;
   double cx{0.0}, clr{0.0};
-  ExchangeBuilder(const gto::AOBasis &basis, const TDKernel &k) : cx(k.exchange_factor), clr(k.lr_factor) {
+  // reuse: the builder serves many products, so the integrals are kept in memory (up to the kernel's eri_store_mb)
+  ExchangeBuilder(const gto::AOBasis &basis, const TDKernel &k, const bool reuse = true)
+      : store_bytes(reuse ? k.eri_store_mb * size_t(1024) * 1024 : 0), cx(k.exchange_factor), clr(k.lr_factor) {
+    if (store_bytes > 0) {
+      store = std::make_shared<NonsymmetricERIStore>();
+      store_lr = std::make_shared<NonsymmetricERIStore>();
+    }
     full = std::make_shared<IntegralEngine>(basis);
+    full->set_precision(k.eri_precision);
     schwarz = full->schwarz();
     if (clr != 0.0) {
       lr = std::make_shared<IntegralEngine>(basis);
+      lr->set_precision(k.eri_precision);
       lr->set_range_separated_omega(k.lr_omega);
+    }
+    if (!k.jfit.empty()) {
+      gto::AOBasis aux = gto::AOBasis::load(basis.atoms(), k.jfit);
+      aux.set_pure(basis.is_pure());
+      df = std::make_shared<IntegralEngineDF>(basis.atoms(), basis.shells(), aux.shells());
+      df->set_integral_policy(IntegralEngineDF::Policy::Stored);
     }
   }
   bool exchange() const { return cx != 0.0 || clr != 0.0; }
   std::vector<JKPair> operator()(const std::vector<Mat> &T, const bool with_k = true) const {
-    std::vector<JKPair> jk = full->coulomb_and_exchange_nonsymmetric(T, schwarz, with_k && exchange());
+    std::vector<JKPair> jk;
+    if (df && (!with_k || !exchange()))
+      jk.assign(T.size(), JKPair{});
+    else
+      jk = full->coulomb_and_exchange_nonsymmetric(T, schwarz, with_k && exchange(), store.get(), store_bytes);
+    // RI-J: the restricted DF Coulomb of the symmetric part gives 2 J
+    if (df)
+      for (size_t k = 0; k < T.size(); k++) {
+        MolecularOrbitals mo;
+        mo.kind = SpinorbitalKind::Restricted;
+        mo.D = 0.5 * (T[k] + T[k].transpose());
+        jk[k].J = 0.5 * df->coulomb(mo);
+        if (jk[k].K.size() == 0)
+          jk[k].K = Mat::Zero(T[k].rows(), T[k].cols());
+      }
     if (!with_k || !exchange())
       return jk;
     for (JKPair &p : jk)
       p.K *= cx;
     if (clr != 0.0) {
-      const std::vector<JKPair> l = lr->coulomb_and_exchange_nonsymmetric(T, schwarz, true);
+      const std::vector<JKPair> l = lr->coulomb_and_exchange_nonsymmetric(T, schwarz, true, store_lr.get(), store_bytes);
       for (size_t k = 0; k < T.size(); k++)
         jk[k].K += clr * l[k].K;
     }
@@ -69,7 +101,10 @@ void td_davidson(const TDProducts &P, int nroots, const bool tda, const double t
   const auto t_start = std::chrono::steady_clock::now();
   const int n = static_cast<int>(P.diag.size());
   nroots = std::min(std::max(1, nroots), n);
-  const int nsolve = std::min(n, nroots + 3), maxsub = std::min(n, std::max(60, 20 * nsolve));
+  const int nsolve = std::min(n, nroots + 3);
+  // the subspace and its two products within 2 GB
+  const int maxsub = std::min({n, std::max(48, 20 * nsolve),
+                               std::max(4 * nsolve, static_cast<int>((size_t(2) << 30) / (3 * sizeof(double) * static_cast<size_t>(n))))});
   Mat V(n, 0), Sp(n, 0), Sm(n, 0);
   // orthonormalised against V (twice), their products appended
   auto add = [&](const Mat &C) {
@@ -407,7 +442,7 @@ Mat td_relaxed_difference_density(const Wavefunction &scf, const TDKernel &kerne
   T.bottomRightCorner(nv, nv) = 0.5 * (P.transpose() * P + M.transpose() * M);
   const Mat Vp = Co * P * Cv.transpose(), Vm = Co * M * Cv.transpose(), Tao = C * T * C.transpose();
   const Mat Vps = 0.5 * (Vp + Vp.transpose());
-  const ExchangeBuilder jkb(scf.basis, kernel);
+  const ExchangeBuilder jkb(scf.basis, kernel, false);
   const std::vector<JKPair> jk = jkb({Vp, Vm, Tao});
   // H+[V] = 4 J[V] - (K[V] + K[V]^T) + 2 F[V], H-[V] = K[V]^T - K[V], K the kernel's exchange, F either spin's kernel
   Mat Hp = 4.0 * jk[0].J, Hm = Mat::Zero(C.rows(), C.rows()), HT = 4.0 * jk[2].J, W = Mat::Zero(C.rows(), C.rows());
@@ -427,7 +462,6 @@ Mat td_relaxed_difference_density(const Wavefunction &scf, const TDKernel &kerne
     kernel.fxc_ao(D0 + e * Vps, D0 + e * Vps, {Vps}, {Vps}, Fa, Fb);
     kernel.fxc_ao(D0 - e * Vps, D0 - e * Vps, {Vps}, {Vps}, Ga, Gb);
     W = (Fa[0] - Ga[0]) / (2.0 * e);
-    kernel.fxc_ao(D0, D0, {Vps}, {Vps}, Fa, Fb);
   }
   const Mat Hpvv = Cv.transpose() * Hp * Cv, Hmvv = Cv.transpose() * Hm * Cv, Hpoo = Co.transpose() * Hp * Co,
             Hmoo = Co.transpose() * Hm * Co;

@@ -373,6 +373,82 @@ static CIResult setup(const ActiveSpace &as, const CIOptions &opts, Space &s, Ha
   return res;
 }
 
+struct CIOperator::Impl {
+  Space s;
+  Hamiltonian H;
+  int rows{1};
+  double ecore{0.0};
+};
+
+CIOperator::CIOperator(const ActiveSpace &as, const CIOptions &opts) {
+  auto p = std::make_shared<Impl>();
+  setup(as, opts, p->s, p->H);
+  p->rows = block_rows(p->s, opts.max_memory_mb);
+  p->ecore = as.e_core;
+  impl_ = p;
+}
+
+double CIOperator::e_core() const { return impl_->ecore; }
+
+Vec CIOperator::sigma(const Vec &c, const Mat &dh) const {
+  if (dh.size() == 0)
+    return occ::qm::cc::sigma(impl_->s, impl_->H, c, impl_->rows);
+  Hamiltonian H = impl_->H;
+  const int n = impl_->s.n;
+  for (int t = 0; t < n; t++)
+    for (int u = 0; u < n; u++)
+      H.h1[t * n + u] += dh(t, u);
+  return occ::qm::cc::sigma(impl_->s, H, c, impl_->rows);
+}
+
+Vec CIOperator::one_electron(const Mat &dh, const Vec &c) const {
+  const Space &s = impl_->s;
+  const int nA = static_cast<int>(s.A.size()), nB = static_cast<int>(s.B.size()), n = s.n;
+  Vec h(n * n);
+  for (int t = 0; t < n; t++)
+    for (int u = 0; u < n; u++)
+      h[t * n + u] = dh(t, u);
+  Vec out = Vec::Zero(c.size());
+  Mat Da, Db;
+  for (int ka0 = 0; ka0 < nA; ka0 += impl_->rows) {
+    const int ka1 = std::min(nA, ka0 + impl_->rows), m = (ka1 - ka0) * nB;
+    build_D(s, c, ka0, ka1, 0, Da);
+    build_D(s, c, ka0, ka1, 1, Db);
+    out.segment(static_cast<size_t>(ka0) * nB, m) += (Da + Db).transpose() * h;
+  }
+  return out;
+}
+
+Mat CIOperator::transition_g(const Vec &c, const Vec &v) const {
+  const Space &s = impl_->s;
+  const int nA = static_cast<int>(s.A.size()), nB = static_cast<int>(s.B.size()), n = s.n;
+  Vec g = Vec::Zero(n * n);
+  Mat Da, Db;
+  for (int ka0 = 0; ka0 < nA; ka0 += impl_->rows) {
+    const int ka1 = std::min(nA, ka0 + impl_->rows), m = (ka1 - ka0) * nB;
+    const Eigen::Map<const Vec> ck(c.data() + static_cast<size_t>(ka0) * nB, m), vk(v.data() + static_cast<size_t>(ka0) * nB, m);
+    build_D(s, c, ka0, ka1, 0, Da);
+    build_D(s, c, ka0, ka1, 1, Db);
+    g += (Da + Db) * vk;
+    build_D(s, v, ka0, ka1, 0, Da);
+    build_D(s, v, ka0, ka1, 1, Db);
+    g += (Da + Db) * ck;
+  }
+  Mat G(n, n);
+  for (int t = 0; t < n; t++)
+    for (int u = 0; u < n; u++)
+      G(t, u) = g[t * n + u];
+  return G;
+}
+
+CIRoot CIOperator::state(const Vec &c) const {
+  CIRoot r;
+  r.c = c / c.norm();
+  r.energy = r.c.dot(occ::qm::cc::sigma(impl_->s, impl_->H, r.c, impl_->rows)) + impl_->ecore;
+  rdms(impl_->s, r.c, impl_->rows, r);
+  return r;
+}
+
 CIRoot ci_state(const ActiveSpace &as, const CIOptions &opts, const Vec &c) {
   Space s;
   Hamiltonian H;

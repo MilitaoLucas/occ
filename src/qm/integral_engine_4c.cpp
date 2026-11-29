@@ -1,4 +1,7 @@
 #include "detail/four_center_kernels.h"
+#include <array>
+#include <atomic>
+#include <tbb/parallel_for.h>
 
 
 namespace occ::qm {
@@ -131,75 +134,175 @@ JKPair IntegralEngine::coulomb_and_exchange(SpinorbitalKind sk,
 }
 
 namespace {
-// every one of the 8 index permutations (ab|cd) of a unique quartet, times scale / 8 (scale = the distinct ones):
-// J_ab += (ab|cd) D_cd, K_ac += (ab|cd) D_bd, so that a non-symmetric D needs no symmetrisation at the end
+// J and K of many non-symmetric densities at once. The densities are held as one array D[(a n + b) nk + k], the
+// density index fastest, so each integral updates nk contiguous values. J needs only the symmetric part
+// S = D + D^T: A_pq += v S_rs, A_rs += v S_pq per unique quartet (v carrying scale / 8), J = A + A^T. K takes all 8
+// permutations (ab|cd) of the quartet, K_ac += v D_bd, unsymmetrised. Densities go in blocks that keep the per-thread
+// accumulators within 1 GB. With a store the first call keeps every Schwarz-significant quartet in memory (no density
+// screening, so that it serves any later density) and later calls replay it instead of evaluating integrals
 template <ShellKind kind>
 std::vector<JKPair> jk_nonsymmetric_list(cint::IntegralEnvironment &env, const AOBasis &basis,
                                          const detail::ShellPairList &shellpairs, const std::vector<Mat> &Ds,
-                                         double precision, const Mat &Schwarz, const bool exchange) {
+                                         double precision, const Mat &Schwarz, const bool exchange,
+                                         NonsymmetricERIStore *store, const size_t store_bytes) {
   using Result = IntegralEngine::IntegralResult<4>;
-  const int n = static_cast<int>(Ds[0].rows());
-  Mat Dmax = Ds[0].cwiseAbs();
-  for (size_t k = 1; k < Ds.size(); k++)
-    Dmax = Dmax.cwiseMax(Ds[k].cwiseAbs());
-  Dmax = 0.5 * (Dmax + Dmax.transpose()).eval();
-  const Mat Dnorm = shellblock_norm<SpinorbitalKind::Restricted, kind>(basis, Dmax);
-  occ::parallel::thread_local_storage<std::vector<JKPair>> local([&Ds, n]() {
-    return std::vector<JKPair>(Ds.size(), JKPair{Mat::Zero(n, n), Mat::Zero(n, n)});
-  });
-  auto f = [&Ds, &local, exchange](const Result &args) {
-    auto &jk = local.local();
-    const int pq = (args.shell[0] == args.shell[1]) ? 1 : 2;
-    const int prqs = (args.shell[0] == args.shell[2]) ? (args.shell[1] == args.shell[3] ? 1 : 2) : 2;
-    const int rs = (args.shell[2] == args.shell[3]) ? 1 : 2;
-    const double scale = pq * rs * prqs / 8.0;
-    for (size_t k = 0; k < Ds.size(); k++) {
-      const Mat &D = Ds[k];
-      Mat &J = jk[k].J, &K = jk[k].K;
-      for (int f3 = 0, f0123 = 0; f3 != args.dims[3]; ++f3) {
-        const int s = f3 + args.bf[3];
-        for (int f2 = 0; f2 != args.dims[2]; ++f2) {
-          const int r = f2 + args.bf[2];
-          for (int f1 = 0; f1 != args.dims[1]; ++f1) {
-            const int q = f1 + args.bf[1];
-            for (int f0 = 0; f0 != args.dims[0]; ++f0, ++f0123) {
-              const int p = f0 + args.bf[0];
-              const double v = args.buffer[f0123] * scale;
+  const int n = static_cast<int>(Ds[0].rows()), ntot = static_cast<int>(Ds.size());
+  const size_t nthr = static_cast<size_t>(occ::parallel::get_num_threads());
+  const size_t per = static_cast<size_t>(n) * n * sizeof(double) * (exchange ? 2 : 1) * std::max<size_t>(nthr, 1);
+  const int block = std::max(1, std::min(ntot, static_cast<int>((size_t(1) << 30) / std::max<size_t>(per, 1))));
+  std::vector<JKPair> out(ntot, JKPair{Mat::Zero(n, n), Mat::Zero(n, n)});
+  for (int k0 = 0; k0 < ntot; k0 += block) {
+    const int nk = std::min(block, ntot - k0);
+    const size_t len = static_cast<size_t>(n) * n * nk;
+    std::vector<double> D(len), S(len);
+    for (int k = 0; k < nk; k++)
+      for (int a = 0; a < n; a++)
+        for (int c = 0; c < n; c++) {
+          const size_t i = (static_cast<size_t>(a) * n + c) * nk + k;
+          D[i] = Ds[k0 + k](a, c);
+          S[i] = Ds[k0 + k](a, c) + Ds[k0 + k](c, a);
+        }
+    struct Acc {
+      std::vector<double> J, K;
+      std::vector<NonsymmetricERIStore::Rec> recs;
+      std::vector<double> vals;
+    };
+    occ::parallel::thread_local_storage<Acc> local([len, exchange]() {
+      return Acc{std::vector<double>(len, 0.0), std::vector<double>(exchange ? len : 0, 0.0), {}, {}};
+    });
+    auto quartet = [&D, &S, exchange, n, nk](Acc &acc, const int *bf, const int *dims, const double scale,
+                                             const double *buffer) {
+      double *J = acc.J.data(), *K = acc.K.data();
+      auto at = [n, nk](const int a, const int b) { return (static_cast<size_t>(a) * n + b) * nk; };
+      for (int f3 = 0, f0123 = 0; f3 != dims[3]; ++f3) {
+        const int s = f3 + bf[3];
+        for (int f2 = 0; f2 != dims[2]; ++f2) {
+          const int r = f2 + bf[2];
+          for (int f1 = 0; f1 != dims[1]; ++f1) {
+            const int q = f1 + bf[1];
+            for (int f0 = 0; f0 != dims[0]; ++f0, ++f0123) {
+              const int p = f0 + bf[0];
+              const double v = buffer[f0123] * scale;
+              if (v == 0.0)
+                continue;
+              double *jpq = J + at(p, q), *jrs = J + at(r, s);
+              const double *srs = S.data() + at(r, s), *spq = S.data() + at(p, q);
+              for (int k = 0; k < nk; k++) {
+                jpq[k] += v * srs[k];
+                jrs[k] += v * spq[k];
+              }
+              if (!exchange)
+                continue;
               const int idx[8][4] = {{p, q, r, s}, {q, p, r, s}, {p, q, s, r}, {q, p, s, r},
                                      {r, s, p, q}, {s, r, p, q}, {r, s, q, p}, {s, r, q, p}};
               for (int x = 0; x < 8; x++) {
-                const int a = idx[x][0], b = idx[x][1], c = idx[x][2], d = idx[x][3];
-                J(a, b) += v * D(c, d);
-                if (exchange)
-                  K(a, c) += v * D(b, d);
+                double *kac = K + at(idx[x][0], idx[x][2]);
+                const double *dbd = D.data() + at(idx[x][1], idx[x][3]);
+                for (int k = 0; k < nk; k++)
+                  kac[k] += v * dbd[k];
               }
             }
           }
         }
       }
+    };
+    if (store && store->complete) {
+      // chunks of 2048 quartets across the threads' lists, so that the replay is balanced
+      std::vector<std::array<size_t, 3>> chunks;
+      for (size_t l = 0; l < store->recs.size(); l++)
+        for (size_t c = 0; c < store->recs[l].size(); c += 2048)
+          chunks.push_back({l, c, std::min(store->recs[l].size(), c + 2048)});
+      tbb::parallel_for(size_t(0), chunks.size(), [&](size_t i) {
+        Acc &acc = local.local();
+        const auto &ch = chunks[i];
+        const double *vals = store->vals[ch[0]].data();
+        for (size_t r = ch[1]; r < ch[2]; r++) {
+          const auto &rc = store->recs[ch[0]][r];
+          quartet(acc, rc.bf, rc.dims, rc.scale, vals + rc.off);
+        }
+      });
     }
-  };
-  detail::evaluate_four_center_tbb<cint::Operator::coulomb, kind>(f, env, basis, shellpairs, Dnorm, Schwarz,
-                                                                    precision);
-  std::vector<JKPair> out(Ds.size(), JKPair{Mat::Zero(n, n), Mat::Zero(n, n)});
-  for (const auto &l : local)
-    for (size_t k = 0; k < Ds.size(); k++) {
-      out[k].J += l[k].J;
-      out[k].K += l[k].K;
+    else {
+      const bool record = store && !store->failed;
+      std::atomic<size_t> recorded{0};
+      std::atomic<bool> over{false};
+      // recording screens by the Schwarz bound alone (shell-block norm 1, that of a normalised trial density), to
+      // serve later densities
+      Mat Dnorm = Mat::Constant(basis.size(), basis.size(), 1.0);
+      if (!record) {
+        Mat Dmax = Ds[k0].cwiseAbs();
+        for (int k = 1; k < nk; k++)
+          Dmax = Dmax.cwiseMax(Ds[k0 + k].cwiseAbs());
+        Dmax = 0.5 * (Dmax + Dmax.transpose()).eval();
+        Dnorm = shellblock_norm<SpinorbitalKind::Restricted, kind>(basis, Dmax);
+      }
+      auto f = [&](const Result &args) {
+        Acc &acc = local.local();
+        const int pq = (args.shell[0] == args.shell[1]) ? 1 : 2;
+        const int prqs = (args.shell[0] == args.shell[2]) ? (args.shell[1] == args.shell[3] ? 1 : 2) : 2;
+        const int rs = (args.shell[2] == args.shell[3]) ? 1 : 2;
+        const double scale = pq * rs * prqs / 8.0;
+        quartet(acc, args.bf.data(), args.dims.data(), scale, args.buffer);
+        if (!record || over.load(std::memory_order_relaxed))
+          return;
+        const size_t cnt = static_cast<size_t>(args.dims[0]) * args.dims[1] * args.dims[2] * args.dims[3];
+        if (recorded.fetch_add(cnt * sizeof(double) + sizeof(NonsymmetricERIStore::Rec)) > store_bytes) {
+          over = true;
+          return;
+        }
+        NonsymmetricERIStore::Rec rc;
+        for (int c = 0; c < 4; c++) {
+          rc.bf[c] = args.bf[c];
+          rc.dims[c] = args.dims[c];
+        }
+        rc.scale = scale;
+        rc.off = acc.vals.size();
+        acc.vals.insert(acc.vals.end(), args.buffer, args.buffer + cnt);
+        acc.recs.push_back(rc);
+      };
+      detail::evaluate_four_center_tbb<cint::Operator::coulomb, kind>(f, env, basis, shellpairs, Dnorm, Schwarz,
+                                                                        precision);
+      if (record) {
+        if (over) {
+          store->failed = true;
+        }
+        else {
+          for (auto &l : local) {
+            store->recs.push_back(std::move(l.recs));
+            store->vals.push_back(std::move(l.vals));
+          }
+          store->bytes = recorded;
+          store->complete = true;
+        }
+      }
     }
+    for (const auto &l : local)
+      for (int k = 0; k < nk; k++)
+        for (int a = 0; a < n; a++)
+          for (int c = 0; c < n; c++) {
+            const size_t i = (static_cast<size_t>(a) * n + c) * nk + k;
+            out[k0 + k].J(a, c) += l.J[i];
+            if (exchange)
+              out[k0 + k].K(a, c) += l.K[i];
+          }
+    for (int k = 0; k < nk; k++)
+      out[k0 + k].J = (out[k0 + k].J + out[k0 + k].J.transpose()).eval();
+  }
   return out;
 }
 } // namespace
 
 std::vector<JKPair> IntegralEngine::coulomb_and_exchange_nonsymmetric(const std::vector<Mat> &Ds,
-                                                                      const Mat &Schwarz, bool exchange) const {
+                                                                      const Mat &Schwarz, bool exchange,
+                                                                      NonsymmetricERIStore *store,
+                                                                      size_t store_bytes) const {
   if (Ds.empty())
     return {};
   if (is_spherical())
     return jk_nonsymmetric_list<ShellKind::Spherical>(m_env, m_aobasis, m_shellpairs, Ds, m_precision, Schwarz,
-                                                      exchange);
+                                                      exchange, store, store_bytes);
   return jk_nonsymmetric_list<ShellKind::Cartesian>(m_env, m_aobasis, m_shellpairs, Ds, m_precision, Schwarz,
-                                                    exchange);
+                                                    exchange, store, store_bytes);
 }
 
 std::vector<Mat>

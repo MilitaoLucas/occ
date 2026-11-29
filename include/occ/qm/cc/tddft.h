@@ -7,14 +7,18 @@
 
 namespace occ::qm::cc {
 
-/// How the kernel products use the grid: the basis evaluated once and kept
-/// when it fits in cache_mb (else per product), functions whose value and
-/// gradient stay below screen on a batch of 128 points dropped there; what
-/// it did: seconds spent, grid points and kept (function, point) pairs.
+/// How the kernel products use the grid: points in batches of batch along a
+/// Morton curve of cell (bohr) cells, those where the ground-state density is
+/// below rho_cut left out; the basis evaluated once and kept when it fits in
+/// cache_mb (else per product), functions whose value and gradient stay
+/// below screen on a batch dropped there; what it did: seconds spent, grid
+/// points kept and kept (function, point) pairs.
 struct TDKernelGrid {
   bool cache{true};
   double screen{1e-10};
   size_t cache_mb{4096};
+  int batch{128};
+  double cell{1.0}, rho_cut{1e-10};
   double seconds{0.0};
   size_t points{0}, function_points{0};
 };
@@ -36,6 +40,15 @@ struct TDKernel {
                      std::vector<Mat> &Fa, std::vector<Mat> &Fb)>
       fxc_ao;
   std::shared_ptr<TDKernelGrid> grid;
+  /// auxiliary basis for the response's Coulomb products (RI-J, e.g.
+  /// def2-universal-jfit); empty: exact four-centre J
+  std::string jfit;
+  /// memory for the four-centre integrals kept between the products of one
+  /// solve (0: evaluated anew for every product)
+  size_t eri_store_mb{4096};
+  /// integral screening of the response's J/K builds (Schwarz bound times the
+  /// shell-block norm of a normalised trial density)
+  double eri_precision{1e-10};
   std::string name{"hf"};
 };
 

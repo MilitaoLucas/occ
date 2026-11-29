@@ -19,6 +19,20 @@ namespace occ::qm {
 using gto::Shell;
 using gto::AOBasis;
 
+/// Shell quartets kept in memory for repeated non-symmetric J/K builds (see
+/// IntegralEngine::coulomb_and_exchange_nonsymmetric).
+struct NonsymmetricERIStore {
+  struct Rec {
+    int bf[4], dims[4];
+    double scale;
+    size_t off;
+  };
+  std::vector<std::vector<Rec>> recs;
+  std::vector<std::vector<double>> vals;
+  bool complete{false}, failed{false};
+  size_t bytes{0};
+};
+
 struct JKPair {
   Mat J, K;
 };
@@ -212,10 +226,15 @@ public:
   /// J[D]_pq = sum_rs (pq|rs) D_rs, K[D]_pr = sum_qs (pq|rs) D_qs (left zero
   /// without exchange), screened by the largest of all densities. The
   /// products of linear response with transition densities need them.
+  /// With a store, the first call keeps the Schwarz-significant quartets in
+  /// memory (up to store_bytes, else the store is marked failed and stays
+  /// unused) and later calls replay them instead of evaluating integrals.
   std::vector<JKPair>
   coulomb_and_exchange_nonsymmetric(const std::vector<Mat> &D,
                                     const Mat &Schwarz = Mat(),
-                                    bool exchange = true) const;
+                                    bool exchange = true,
+                                    NonsymmetricERIStore *store = nullptr,
+                                    size_t store_bytes = 0) const;
 
   Eigen::Tensor<double, 4>
   four_center_integrals_tensor(const Mat &Schwarz = Mat()) const;

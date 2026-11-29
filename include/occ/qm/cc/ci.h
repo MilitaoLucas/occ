@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <occ/qm/wavefunction.h>
 #include <string>
 #include <vector>
@@ -75,6 +76,26 @@ CIRoot ci_state(const ActiveSpace &as, const CIOptions &opts, const Vec &c);
 
 /// H c without the core energy, for any vector c of the active space.
 Vec ci_sigma(const ActiveSpace &as, const CIOptions &opts, const Vec &c);
+
+/// The string space and sigma-vector Hamiltonian of an active space, built
+/// once for repeated products (ci_state / ci_sigma rebuild them per call).
+class CIOperator {
+public:
+  CIOperator(const ActiveSpace &as, const CIOptions &opts = {});
+  /// (H + sum_tu dh_tu E_tu) c without the core energy; dh empty: H c
+  Vec sigma(const Vec &c, const Mat &dh = Mat()) const;
+  /// sum_tu dh_tu E_tu c
+  Vec one_electron(const Mat &dh, const Vec &c) const;
+  /// spin-summed <v|E_tu|c> + <c|E_tu|v>
+  Mat transition_g(const Vec &c, const Vec &v) const;
+  /// energy and RDMs of c (normalised here), as ci_state
+  CIRoot state(const Vec &c) const;
+  double e_core() const;
+
+private:
+  struct Impl;
+  std::shared_ptr<const Impl> impl_;
+};
 
 /// Knowles-Handy / Olsen determinant CI with a Davidson solver. Throws on an
 /// unrestricted reference, more than 64 active orbitals, or no convergence.
