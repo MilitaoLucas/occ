@@ -21,22 +21,32 @@ namespace occ::qm::cc {
 using T4 = Eigen::Tensor<double, 4>;
 
 namespace {
-// the kernel's exact exchange c_x K[T] of non-symmetric AO densities, and J[T]
+// the kernel's exact exchange of non-symmetric AO densities, c_x K[T] + c_lr K_erf[T] (range-separated hybrids:
+// c_x = alpha + beta on 1/r, c_lr = -beta on erf(omega r) / r), and J[T]; the erf engine shares the 1/r Schwarz bound
 struct ExchangeBuilder {
-  std::shared_ptr<IntegralEngine> full;
+  std::shared_ptr<IntegralEngine> full, lr;
   Mat schwarz;
-  double cx{0.0};
-  ExchangeBuilder(const gto::AOBasis &basis, const TDKernel &k) : cx(k.exchange_factor) {
+  double cx{0.0}, clr{0.0};
+  ExchangeBuilder(const gto::AOBasis &basis, const TDKernel &k) : cx(k.exchange_factor), clr(k.lr_factor) {
     full = std::make_shared<IntegralEngine>(basis);
     schwarz = full->schwarz();
+    if (clr != 0.0) {
+      lr = std::make_shared<IntegralEngine>(basis);
+      lr->set_range_separated_omega(k.lr_omega);
+    }
   }
-  bool exchange() const { return cx != 0.0; }
+  bool exchange() const { return cx != 0.0 || clr != 0.0; }
   std::vector<JKPair> operator()(const std::vector<Mat> &T, const bool with_k = true) const {
     std::vector<JKPair> jk = full->coulomb_and_exchange_nonsymmetric(T, schwarz, with_k && exchange());
     if (!with_k || !exchange())
       return jk;
     for (JKPair &p : jk)
       p.K *= cx;
+    if (clr != 0.0) {
+      const std::vector<JKPair> l = lr->coulomb_and_exchange_nonsymmetric(T, schwarz, true);
+      for (size_t k = 0; k < T.size(); k++)
+        jk[k].K += clr * l[k].K;
+    }
     return jk;
   }
 };
@@ -469,17 +479,29 @@ TDResult tddft(const Wavefunction &scf, const TDKernel &kernel, const TDOptions 
   res.triplet = opts.triplet;
   res.kernel = kernel.name;
   res.solver = opts.solver == "dense" || (opts.solver != "davidson" && n <= 2000) ? "dense" : "davidson";
+  // a kernel with products only (meta-GGA) has no dense matrix
+  if (kernel.fxc_ao && !kernel.fxc) {
+    if (opts.solver == "dense")
+      throw std::runtime_error("TDDFT: " + kernel.name + " has no dense kernel; use the Davidson");
+    res.solver = "davidson";
+  }
   Vec w;
   Mat XpY, XmY;
   if (res.solver == "davidson")
     td_davidson(td_products(scf, kernel, opts.triplet), want, opts.tda, opts.tol, opts.max_iter, w, XpY, XmY, res.info);
   else {
     const T4 ovov = mo_eri_general(engine, Co, Cv, Co, Cv);
-    const double cx = kernel.exchange_factor, kj = opts.triplet ? 0.0 : 2.0;
+    const double cx = kernel.exchange_factor, clr = kernel.lr_factor, kj = opts.triplet ? 0.0 : 2.0;
     Mat A(n, n), B(n, n);
-    T4 oovv;
+    T4 oovv, oovv_lr, ovov_lr;
     if (cx != 0.0)
       oovv = mo_eri_general(engine, Co, Co, Cv, Cv);
+    if (clr != 0.0) {
+      IntegralEngine lr(scf.basis);
+      lr.set_range_separated_omega(kernel.lr_omega);
+      oovv_lr = mo_eri_general(lr, Co, Co, Cv, Cv);
+      ovov_lr = mo_eri_general(lr, Co, Cv, Co, Cv);
+    }
     for (int i = 0; i < no; i++)
       for (int a = 0; a < nv; a++)
         for (int j = 0; j < no; j++)
@@ -487,6 +509,10 @@ TDResult tddft(const Wavefunction &scf, const TDKernel &kernel, const TDOptions 
             const double J = kj * ovov(i, a, j, b);
             A(i * nv + a, j * nv + b) = cx != 0.0 ? J - cx * oovv(i, j, a, b) : J;
             B(i * nv + a, j * nv + b) = cx != 0.0 ? J - cx * ovov(i, b, j, a) : J;
+            if (clr != 0.0) {
+              A(i * nv + a, j * nv + b) -= clr * oovv_lr(i, j, a, b);
+              B(i * nv + a, j * nv + b) -= clr * ovov_lr(i, b, j, a);
+            }
           }
     if (kernel.fxc) {
       const Mat K = kernel.fxc(Co, Cv, opts.triplet);

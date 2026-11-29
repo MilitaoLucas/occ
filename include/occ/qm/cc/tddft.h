@@ -20,11 +20,14 @@ struct TDKernelGrid {
 };
 
 /// The response kernel of the ground state: the fraction of exact exchange
+/// (with the long-range part of range-separated hybrids)
 /// and, for a functional, its xc kernel f_ia,jb over the occupied x virtual
 /// pairs (index i * n_vir + a) of the orbitals given, singlet or triplet. HF
 /// and CIS: exchange_factor 1 and no fxc. occ::dft::td_kernel builds it.
 struct TDKernel {
   double exchange_factor{1.0};
+  /// range-separated hybrids: the exact exchange is exchange_factor K[1/r] + lr_factor K[erf(lr_omega r) / r]
+  double lr_factor{0.0}, lr_omega{0.0};
   std::function<Mat(const Mat &Cocc, const Mat &Cvir, bool triplet)> fxc;
   /// The kernel as products: for spin densities D0a, D0b of the ground state
   /// and symmetric AO trial densities (Ta[k], Tb[k]), AO matrices with

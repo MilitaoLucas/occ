@@ -116,19 +116,22 @@ Mat fxc_matrix(const DFTMethod &method, const gto::AOBasis &basis, const occ::nu
 //   p_s = sum_u r2_su t_u + sum_c rs_s,c D_c,  Q_c = sum_u t_u rs_u,c + sum_c' s2_cc' D_c',
 //   V_a = 2 Q_aa g_a + Q_ab g_b + 2 vs_aa grad t_a + vs_ab grad t_b (b alike),
 // D_aa = 2 g_a . grad t_a, D_ab = g_a . grad t_b + g_b . grad t_a, D_bb = 2 g_b . grad t_b, g_s = grad rho_s.
+// Meta-GGA adds the kinetic-energy densities, tau_s = 1/2 sum D_s grad chi . grad chi and their trial u_s alike:
+// p_s += sum_u rt_s,u u_u, Q_c += sum_u st_c,u u_u, and F_s += int w R_s 1/2 grad chi . grad chi with
+// R_s = sum_u rt_u,s t_u + sum_c st_c,s D_c + sum_u tt_su u_u (libxc's v2rhotau, v2sigmatau, v2tau2; no laplacian).
 // The basis is evaluated on the grid once, in batches of 128 points with the functions below the screen dropped.
 struct FxcProducts {
   DFTMethod method;
   gto::AOBasis basis;
   std::shared_ptr<occ::numint::MolecularGrid> grid;
   std::shared_ptr<TDKernelGrid> settings;
-  bool gga{false};
+  bool gga{false}, mgga{false};
   struct Batch {
     size_t first{0};
     int np{0};
     std::vector<int> idx;
     Mat phi, dphi[3];
-    Vec w, r2[3], rs[6], s2[6], vs[3], ga[3], gb[3];
+    Vec w, r2[3], rs[6], s2[6], vs[3], ga[3], gb[3], rt[4], st[6], tt[3];
   };
   std::vector<Batch> batches;
   Mat D0a, D0b;
@@ -202,6 +205,20 @@ struct FxcProducts {
         b.gb[c] = gga ? Vec(2.0 * Pb.cwiseProduct(b.dphi[c]).rowwise().sum()) : Vec::Zero(np);
       }
       std::vector<double> rh(2 * np), sg(3 * np), vr(2 * np), vs(3 * np), r2(3 * np), rs(6 * np), s2(6 * np);
+      std::vector<double> lp(2 * np, 0.0), ta(2 * np, 0.0), vl(2 * np), vt(2 * np), rl(4 * np), rt(4 * np), sl(6 * np),
+          st(6 * np), ll(3 * np), lt(4 * np), tt(3 * np);
+      if (mgga) {
+        Vec tA = Vec::Zero(np), tB = Vec::Zero(np);
+        const Mat SA = sub(Da, b.idx), SB = sub(Db, b.idx);
+        for (int c = 0; c < 3; c++) {
+          tA += 0.5 * (b.dphi[c] * SA).cwiseProduct(b.dphi[c]).rowwise().sum();
+          tB += 0.5 * (b.dphi[c] * SB).cwiseProduct(b.dphi[c]).rowwise().sum();
+        }
+        for (int p = 0; p < np; p++) {
+          ta[2 * p] = tA(p);
+          ta[2 * p + 1] = tB(p);
+        }
+      }
       for (int p = 0; p < np; p++) {
         rh[2 * p] = ra(p);
         rh[2 * p + 1] = rb(p);
@@ -218,13 +235,27 @@ struct FxcProducts {
       for (int c = 0; c < 3; c++)
         b.r2[c] = b.vs[c] = Vec::Zero(np);
       for (int c = 0; c < 6; c++)
-        b.rs[c] = b.s2[c] = Vec::Zero(np);
+        b.rs[c] = b.s2[c] = b.st[c] = Vec::Zero(np);
+      for (int c = 0; c < 4; c++)
+        b.rt[c] = Vec::Zero(np);
+      for (int c = 0; c < 3; c++)
+        b.tt[c] = Vec::Zero(np);
       for (const auto &f : method.functionals_polarized) {
         xc_func_type func;
         if (xc_func_init(&func, static_cast<int>(f.id()), XC_POLARIZED) != 0)
           throw std::runtime_error("TDDFT kernel: libxc cannot initialise " + f.name());
-        const bool isg = func.info->family != XC_FAMILY_LDA;
-        if (isg) {
+        const int fam = func.info->family;
+        const bool isg = fam != XC_FAMILY_LDA, ism = fam == XC_FAMILY_MGGA || fam == XC_FAMILY_HYB_MGGA;
+        if (ism && (func.info->flags & XC_FLAGS_NEEDS_LAPLACIAN)) {
+          xc_func_end(&func);
+          throw std::runtime_error("TDDFT kernel: " + f.name() + " needs the laplacian, whose kernel is not implemented");
+        }
+        if (ism) {
+          xc_mgga_vxc(&func, np, rh.data(), sg.data(), lp.data(), ta.data(), vr.data(), vs.data(), vl.data(), vt.data());
+          xc_mgga_fxc(&func, np, rh.data(), sg.data(), lp.data(), ta.data(), r2.data(), rs.data(), rl.data(), rt.data(),
+                      s2.data(), sl.data(), st.data(), ll.data(), lt.data(), tt.data());
+        }
+        else if (isg) {
           xc_gga_vxc(&func, np, rh.data(), sg.data(), vr.data(), vs.data());
           xc_gga_fxc(&func, np, rh.data(), sg.data(), r2.data(), rs.data(), s2.data());
         }
@@ -245,6 +276,14 @@ struct FxcProducts {
             b.rs[c](p) += sc * rs[6 * p + c];
             b.s2[c](p) += sc * s2[6 * p + c];
           }
+          if (!ism)
+            continue;
+          for (int c = 0; c < 4; c++)
+            b.rt[c](p) += sc * rt[4 * p + c];
+          for (int c = 0; c < 6; c++)
+            b.st[c](p) += sc * st[6 * p + c];
+          for (int c = 0; c < 3; c++)
+            b.tt[c](p) += sc * tt[3 * p + c];
         }
       }
       if (!cached) {
@@ -290,6 +329,7 @@ struct FxcProducts {
           Vec pa = b0.r2[0].cwiseProduct(ta) + b0.r2[1].cwiseProduct(tb);
           Vec pb = b0.r2[1].cwiseProduct(ta) + b0.r2[2].cwiseProduct(tb);
           Mat Ma = 0.5 * pa.asDiagonal() * b.phi, Mb;
+          Vec Ra, Rb;
           if (gga) {
             Vec gta[3], gtb[3];
             Vec Daa = Vec::Zero(np), Dab = Vec::Zero(np), Dbb = Vec::Zero(np);
@@ -303,9 +343,31 @@ struct FxcProducts {
             const Vec *R = b0.rs, *S = b0.s2;
             pa += R[0].cwiseProduct(Daa) + R[1].cwiseProduct(Dab) + R[2].cwiseProduct(Dbb);
             pb += R[3].cwiseProduct(Daa) + R[4].cwiseProduct(Dab) + R[5].cwiseProduct(Dbb);
-            const Vec Qaa = R[0].cwiseProduct(ta) + R[3].cwiseProduct(tb) + S[0].cwiseProduct(Daa) + S[1].cwiseProduct(Dab) + S[2].cwiseProduct(Dbb);
-            const Vec Qab = R[1].cwiseProduct(ta) + R[4].cwiseProduct(tb) + S[1].cwiseProduct(Daa) + S[3].cwiseProduct(Dab) + S[4].cwiseProduct(Dbb);
-            const Vec Qbb = R[2].cwiseProduct(ta) + R[5].cwiseProduct(tb) + S[2].cwiseProduct(Daa) + S[4].cwiseProduct(Dab) + S[5].cwiseProduct(Dbb);
+            Vec Qaa = R[0].cwiseProduct(ta) + R[3].cwiseProduct(tb) + S[0].cwiseProduct(Daa) + S[1].cwiseProduct(Dab) + S[2].cwiseProduct(Dbb);
+            Vec Qab = R[1].cwiseProduct(ta) + R[4].cwiseProduct(tb) + S[1].cwiseProduct(Daa) + S[3].cwiseProduct(Dab) + S[4].cwiseProduct(Dbb);
+            Vec Qbb = R[2].cwiseProduct(ta) + R[5].cwiseProduct(tb) + S[2].cwiseProduct(Daa) + S[4].cwiseProduct(Dab) + S[5].cwiseProduct(Dbb);
+            if (mgga) {
+              Vec ua = Vec::Zero(np), ub;
+              const Mat Ts = sub(Ta[k], b0.idx);
+              for (int c = 0; c < 3; c++)
+                ua += 0.5 * (b.dphi[c] * Ts).cwiseProduct(b.dphi[c]).rowwise().sum();
+              if (s != 0)
+                ub = s * ua;
+              else {
+                ub = Vec::Zero(np);
+                const Mat Tt = sub(Tb[k], b0.idx);
+                for (int c = 0; c < 3; c++)
+                  ub += 0.5 * (b.dphi[c] * Tt).cwiseProduct(b.dphi[c]).rowwise().sum();
+              }
+              const Vec *RT = b0.rt, *ST = b0.st, *TT = b0.tt;
+              pa += RT[0].cwiseProduct(ua) + RT[1].cwiseProduct(ub);
+              pb += RT[2].cwiseProduct(ua) + RT[3].cwiseProduct(ub);
+              Qaa += ST[0].cwiseProduct(ua) + ST[1].cwiseProduct(ub);
+              Qab += ST[2].cwiseProduct(ua) + ST[3].cwiseProduct(ub);
+              Qbb += ST[4].cwiseProduct(ua) + ST[5].cwiseProduct(ub);
+              Ra = RT[0].cwiseProduct(ta) + RT[2].cwiseProduct(tb) + ST[0].cwiseProduct(Daa) + ST[2].cwiseProduct(Dab) + ST[4].cwiseProduct(Dbb) + TT[0].cwiseProduct(ua) + TT[1].cwiseProduct(ub);
+              Rb = RT[1].cwiseProduct(ta) + RT[3].cwiseProduct(tb) + ST[1].cwiseProduct(Daa) + ST[3].cwiseProduct(Dab) + ST[5].cwiseProduct(Dbb) + TT[1].cwiseProduct(ua) + TT[2].cwiseProduct(ub);
+            }
             Ma = 0.5 * pa.asDiagonal() * b.phi;
             if (s == 0)
               Mb = 0.5 * pb.asDiagonal() * b.phi;
@@ -320,13 +382,20 @@ struct FxcProducts {
           }
           else if (s == 0)
             Mb = 0.5 * pb.asDiagonal() * b.phi;
-          const Mat Ga = b.phi.transpose() * (b0.w.asDiagonal() * Ma);
+          Mat Ga = b.phi.transpose() * (b0.w.asDiagonal() * Ma);
+          // the tau vertex, symmetric: 1/4 of it here, as Ga enters as Ga + Ga^T
+          if (mgga)
+            for (int c = 0; c < 3; c++)
+              Ga.noalias() += 0.25 * b.dphi[c].transpose() * (b0.w.cwiseProduct(Ra).asDiagonal() * b.dphi[c]);
           for (int j = 0; j < nb; j++)
             for (int i = 0; i < nb; i++)
               fa[k](b0.idx[i], b0.idx[j]) += Ga(i, j) + Ga(j, i);
           if (s != 0)
             continue;
-          const Mat Gb = b.phi.transpose() * (b0.w.asDiagonal() * Mb);
+          Mat Gb = b.phi.transpose() * (b0.w.asDiagonal() * Mb);
+          if (mgga)
+            for (int c = 0; c < 3; c++)
+              Gb.noalias() += 0.25 * b.dphi[c].transpose() * (b0.w.cwiseProduct(Rb).asDiagonal() * b.dphi[c]);
           for (int j = 0; j < nb; j++)
             for (int i = 0; i < nb; i++)
               fb[k](b0.idx[i], b0.idx[j]) += Gb(i, j) + Gb(j, i);
@@ -353,15 +422,19 @@ occ::qm::cc::TDKernel td_kernel(const std::string &method, const gto::AOBasis &b
   if (method.empty() || method == "hf" || method == "rhf")
     return k;
   DFTMethod m = get_dft_method(method);
-  if (m.range_separated_parameters().omega != 0.0)
-    throw std::runtime_error("TDDFT kernel: " + method + " is range-separated; its kernel is not implemented");
+  const auto rs = m.range_separated_parameters();
   k.exchange_factor = m.exchange_factor();
-  bool gga = false;
+  // libxc's cam coefficients: alpha K + beta K_sr = (alpha + beta) K - beta K_erf, as occ's SCF builds it
+  if (rs.omega != 0.0) {
+    k.exchange_factor = rs.alpha + rs.beta;
+    k.lr_factor = -rs.beta;
+    k.lr_omega = rs.omega;
+  }
+  bool gga = false, mgga = false;
   for (const auto &f : m.functionals_polarized) {
     const auto fam = f.family();
-    if (fam == DensityFunctional::MGGA || fam == DensityFunctional::HMGGA)
-      throw std::runtime_error("TDDFT kernel: " + method + " is a meta-GGA; its kernel is not implemented");
-    gga = gga || fam == DensityFunctional::GGA || fam == DensityFunctional::HGGA;
+    mgga = mgga || fam == DensityFunctional::MGGA || fam == DensityFunctional::HMGGA;
+    gga = gga || mgga || fam == DensityFunctional::GGA || fam == DensityFunctional::HGGA;
   }
   auto g = std::make_shared<occ::numint::MolecularGrid>(basis, grid);
   k.grid = std::make_shared<TDKernelGrid>();
@@ -377,6 +450,7 @@ occ::qm::cc::TDKernel td_kernel(const std::string &method, const gto::AOBasis &b
   prod->grid = g;
   prod->settings = k.grid;
   prod->gga = gga;
+  prod->mgga = mgga;
   k.fxc_ao = [prod](const Mat &D0a, const Mat &D0b, const std::vector<Mat> &Ta, const std::vector<Mat> &Tb,
                     std::vector<Mat> &Fa, std::vector<Mat> &Fb) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -385,6 +459,9 @@ occ::qm::cc::TDKernel td_kernel(const std::string &method, const gto::AOBasis &b
     prod->apply(Ta, Tb, Fa, Fb);
     prod->settings->seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   };
+  // meta-GGA: products only, the dense kernel has no tau terms
+  if (mgga)
+    return k;
   k.fxc = [m, basis, g, gga, memo](const Mat &Co, const Mat &Cv, const bool triplet) {
     if (memo->Co.size() != Co.size() || memo->Cv.size() != Cv.size() || memo->Co != Co || memo->Cv != Cv) {
       memo->Co = Co;
