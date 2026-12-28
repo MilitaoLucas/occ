@@ -1088,6 +1088,28 @@ TEST_CASE("DF Coulomb matrix consistency") {
     REQUIRE(all_close(jk_nodf.J, j_df_direct, 1e-2, 1e-4));
   }
 
+  SECTION("Direct and stored exchange agree with unequal spin counts") {
+    occ::qm::MolecularOrbitals mo_u;
+    mo_u.kind = occ::qm::SpinorbitalKind::Unrestricted;
+    mo_u.n_ao = aobasis.nbf();
+    mo_u.n_alpha = 6;
+    mo_u.n_beta = 4;
+    auto [rows, cols] =
+        occ::qm::matrix_dimensions<occ::qm::SpinorbitalKind::Unrestricted>(
+            mo_u.n_ao);
+    mo_u.C = occ::Mat::Random(rows, cols);
+    mo_u.update_occupied_orbitals();
+    mo_u.update_density_matrix();
+    occ::qm::IntegralEngineDF engine_df(h2o_atoms, aobasis.shells(),
+                                        auxbasis.shells());
+    engine_df.set_integral_policy(occ::qm::IntegralEngineDF::Direct);
+    auto direct = engine_df.coulomb_and_exchange(mo_u);
+    engine_df.set_integral_policy(occ::qm::IntegralEngineDF::Stored);
+    auto stored = engine_df.coulomb_and_exchange(mo_u);
+    REQUIRE(all_close(direct.J, stored.J, 1e-10, 1e-12));
+    REQUIRE(all_close(direct.K, stored.K, 1e-10, 1e-12));
+  }
+
   SECTION("Open-shell water (multiplicity 3)") {
     // Create unrestricted MO with 10 electrons: 6 alpha, 4 beta
     occ::qm::MolecularOrbitals mo_u;

@@ -1211,7 +1211,9 @@ JKPair direct_coulomb_and_exchange_operator_kernel_u(
     const MolecularOrbitals &mo, const CoulombMetric &V_LLt,
     cint::Optimizer &opt) {
   occ::timing::start(occ::timing::category::df);
-  size_t nocc = mo.n_ao;
+  // Half-transformed integrals of the occupied orbitals only: nbf x ndf each,
+  // the largest allocation of the build.
+  const size_t n_alpha = mo.occ_alpha().cols(), n_beta = mo.occ_beta().cols();
   const auto nthreads = occ::parallel::get_num_threads();
   const auto nbf = engine.aobasis().nbf();
   const auto ndf = engine.auxbasis().nbf();
@@ -1225,8 +1227,8 @@ JKPair direct_coulomb_and_exchange_operator_kernel_u(
   std::vector<Mat> KK(nthreads, Mat::Zero(rows, cols));
   Mat J = Mat::Zero(rows, cols), K = Mat::Zero(rows, cols);
 
-  std::vector<Mat> iuP_alpha(nocc, Mat::Zero(nbf, ndf));
-  std::vector<Mat> iuP_beta(nocc, Mat::Zero(nbf, ndf));
+  std::vector<Mat> iuP_alpha(n_alpha, Mat::Zero(nbf, ndf));
+  std::vector<Mat> iuP_beta(n_beta, Mat::Zero(nbf, ndf));
 
   auto jk_lambda_1 = jk_lambda_direct_polarized(
       gg_alpha, gg_beta, iuP_alpha, iuP_beta, block::a(mo.D), block::b(mo.D),
@@ -1249,15 +1251,14 @@ JKPair direct_coulomb_and_exchange_operator_kernel_u(
   }
 
   auto klambda = [&](int thread_id) {
-    Mat Xa = Mat::Zero(nbf, ndf);
-    Mat Xb = Mat::Zero(nbf, ndf);
-    for (size_t i = 0; i < nocc; i++) {
-      if (i % nthreads != thread_id)
-        continue;
-      Xa = V_LLt.solve(iuP_alpha[i].transpose());
-      Xb = V_LLt.solve(iuP_beta[i].transpose());
-      block::a(KK[thread_id]).noalias() += iuP_alpha[i] * Xa;
-      block::b(KK[thread_id]).noalias() += iuP_beta[i] * Xb;
+    Mat X;
+    for (size_t i = thread_id; i < n_alpha; i += nthreads) {
+      X = V_LLt.solve(iuP_alpha[i].transpose());
+      block::a(KK[thread_id]).noalias() += iuP_alpha[i] * X;
+    }
+    for (size_t i = thread_id; i < n_beta; i += nthreads) {
+      X = V_LLt.solve(iuP_beta[i].transpose());
+      block::b(KK[thread_id]).noalias() += iuP_beta[i] * X;
     }
   };
 
