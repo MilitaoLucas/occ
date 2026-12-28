@@ -2091,3 +2091,34 @@ TEST_CASE("Long-range exchange needs no toggling", "[range-separated]") {
   CHECK((hf.compute_K_long_range(mo, 0.3) - K_lr).cwiseAbs().maxCoeff() ==
         Catch::Approx(0.0).margin(1e-12));
 }
+
+TEST_CASE("Diffuse shells of high angular momentum repel", "[integrals]") {
+  // The Coulomb energy of one filled shell scales as sqrt(exponent). libcint's
+  // default primitive cutoff dropped it altogether for the diffuse h, i shells
+  // (HGBSP2-7 has h functions down to 0.0007 on U).
+  const std::vector<occ::core::Atom> atoms{{2, 0.0, 0.0, 0.0}};
+  auto coulomb = [&](int l, double exponent) {
+    occ::gto::Shell shell(l, {exponent}, {{1.0}}, {0.0, 0.0, 0.0});
+    shell.kind = occ::gto::Shell::Kind::Spherical;
+    shell.incorporate_shell_norm();
+    occ::gto::AOBasis basis(atoms, {shell}, "single shell");
+    const int n = 2 * l + 1;
+    MolecularOrbitals mo;
+    mo.kind = SpinorbitalKind::Restricted;
+    mo.n_alpha = mo.n_beta = mo.n_ao = n;
+    mo.C = mo.Cocc = mo.D = Mat::Identity(n, n);
+    mo.energies = occ::Vec::Zero(n);
+    const auto jk = HartreeFock(basis).compute_JK(mo);
+    return std::array<double, 2>{jk.J.trace(), jk.K.trace()};
+  };
+  for (int l = 0; l < 7; l++) {
+    const auto ref = coulomb(l, 1.0);
+    REQUIRE(ref[0] > 0.0);
+    for (double a : {1e-1, 1e-2, 1e-3, 7e-4, 1e-4}) {
+      const auto diffuse = coulomb(l, a);
+      INFO("l = " << l << ", exponent " << a);
+      CHECK(diffuse[0] == Catch::Approx(ref[0] * std::sqrt(a)).epsilon(1e-10));
+      CHECK(diffuse[1] == Catch::Approx(ref[1] * std::sqrt(a)).epsilon(1e-10));
+    }
+  }
+}

@@ -45,6 +45,7 @@ static constexpr int exponent_cutoff_offset = PTR_EXPCUTOFF;
 static constexpr int rinv_origin_offset = PTR_RINV_ORIG;
 static constexpr int rinv_zeta_offset = PTR_RINV_ZETA;
 static constexpr int range_omega_offset = PTR_RANGE_OMEGA;
+static constexpr int expcutoff_offset = PTR_EXPCUTOFF;
 static constexpr int f12_zeta_offset = PTR_F12_ZETA;
 #define XXSTRINGIFY(s) XSTRINGIFY(s)
 #define XSTRINGIFY(s) #s

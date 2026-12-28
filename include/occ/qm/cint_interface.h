@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <cmath>
 #include <occ/core/multipole.h>
 #include <occ/gto/shell.h>
 
@@ -147,6 +149,19 @@ public:
       std::copy(exp, exp + nprim, std::back_inserter(m_env_data));
       std::copy(coeff, coeff + ncoef, std::back_inserter(m_env_data));
     }
+    // libcint skips primitives it estimates below exp(-60), taking (d + 1)^l
+    // for the polynomial of a shell where (d + 1/sqrt(a))^l is meant. For
+    // diffuse shells of high l that is too small by a^(-l/2) per shell, and
+    // (hh|hh) with a = 0.001 came out as zero. Allow for it, keeping exp(-40)
+    // for the skipped terms; other basis sets stay at libcint's default.
+    double missing = 0.0;
+    for (const auto &shell : basis) {
+      const double a = shell.exponents.minCoeff();
+      if (a > 0.0)
+        missing = std::max(missing, -0.5 * shell.l * std::log(a));
+    }
+    if (4 * missing > 20.0)
+      m_env_data[libcint::expcutoff_offset] = 40.0 + 4 * missing;
   }
 
   void set_common_origin(const std::array<double, 3> &origin);
